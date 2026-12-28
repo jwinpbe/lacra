@@ -1,0 +1,220 @@
+/// The `fit` command.
+namespace lacra.app
+
+/// Why a picture has no JPEG that would do.
+priv struct Unfit { why: str }
+
+/// What fitting one picture came to.
+@derive(std.Json)
+priv struct Fitted {
+    path: str,
+    /// `.None` when the original is a JPEG that is already smaller, and nothing was written.
+    output: Option<str>,
+    bytes_before: u64,
+    bytes_after: u64,
+    quality: u32,
+    subsampling: str,
+    score: f64,
+}
+
+/// One row of columns: the size now, what that saved, the score and the file. A picture that was
+/// already smaller keeps its own size and has no score. The name comes last, so rows line up
+/// without knowing the names that follow.
+priv fn Fitted.line(f: Fitted) -> str {
+    let (before, after) = (f.bytes_before, f.bytes_after)
+    let .Some(output) = f.output else { return "${right(size(before), 4)} kept     - ${f.path}" }
+    // Rounded down, so nothing is ever 100% smaller.
+    let change = if after <= before { "-${(before - after) * 100 / before}%" } else { "+${(after - before) * 100 / before}%" }
+    "${right(size(after), 4)} ${right(change, 4)} ${right(std.text.fmt_f64_fixed(f.score, 2), 5)} $output"
+}
+
+/// A picture's JPEG, not written yet.
+priv struct Squeezed { fitted: Fitted, jpeg: Vec<u8> }
+
+priv fn Squeezed.new(original: str, output: str, at_least: f64) -> Squeezed
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { Unfit, std.sys.IoError, lacra.Unreadable, lacra.Mismatch }
+{
+    try {
+        let (fit, before, is_jpeg) = lacra.fit_file(original, at_least)?
+        let after = fit.jpeg.len()
+        let fitted = Fitted {
+            path: original.clone(), output: if is_jpeg && before <= after { .None } else { .Some(output.clone()) }, bytes_before: before, bytes_after: after,
+            quality: fit.quality, subsampling: if fit.subsampled { "4:2:0" } else { "4:4:4" }, score: fit.score,
+        }
+        let lacra.Fit { jpeg, .. } = fit
+        Squeezed { fitted, jpeg }
+    } catch {
+        lacra.Short { score } => fail Unfit { why: "no JPEG of $original scores $at_least; the best reaches ${std.text.fmt_f64_fixed(score, 4)}" }
+        lacra.Unconvertible { path, why } => fail Unfit { why: "$path: cannot convert to sRGB ($why)" }
+        image.Error.PixelLimit { .. } => fail Unfit { why: "$original is too large to encode as JPEG" }
+        image.Error.Malformed | image.Error.Unsupported => fail Unfit { why: "could not encode $original as JPEG" }
+        _ => ?
+    }
+}
+
+priv fn fit(original: str, output: Option<str>, at_least: f64, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch }
+{
+    if output is .Some(path) { check_writable(path)? }
+    let Squeezed { fitted, jpeg } = Squeezed.new(original, output ?? beside(original), at_least) catch {
+        Unfit { why } => return complain(why)
+        _ => ?
+    }
+    if fitted.output is .Some(path) { std.sys.Fs.write(path, jpeg)? }
+    let out = if json { std.json.encode(fitted) } else { fitted.line() }
+    std.sys.Stdio.write_out("$out\n")?
+    0
+}
+
+/// Pictures worked on at a time. One can't keep every core busy, but each takes about 75 bytes of
+/// memory a pixel.
+priv const PICTURES: u64 = 2
+
+/// Fits several pictures. One that can't be done is complained about and doesn't stop the rest.
+/// Two never write the same file, and [[fit]]'s own files are left alone, so running it on `*.jpg`
+/// again doesn't squeeze them twice.
+priv fn fit_several(first: str, more: [str], at_least: f64, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError }
+{
+    let paths: Vec<str> = [first.clone()]
+    for path in more { paths.push(path.clone()) }
+    let next = std.sync.Atomic.new(0u64)
+    let tray = std.sync.Mutex.new(Tray { waiting: [.None for _ in paths], entries: [], made: [], failed: false, broken: .None })
+    std.tasks.parallel_for(PICTURES) { _ => take_turns(paths, at_least, json, next, tray) }
+    let Tray { entries, failed, broken, .. } = std.sync.Mutex.into_inner(move tray)
+    if json { std.sys.Stdio.write_out("${json_array(entries)}\n")? }
+    if move broken is .Some(error) { fail error }
+    if failed { 1 } else { 0 }
+}
+
+/// One worker: fits pictures until there are none left.
+priv fn take_turns(paths: [str], at_least: f64, json: bool, next: std.sync.Atomic<u64>, tray: std.sync.Mutex<Tray>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    loop {
+        let i = next.fetch_add(1, .Relaxed)
+        if i >= paths.len() { return }
+        let outcome = squeeze(paths[i], at_least)
+        tray.with { mut t =>
+            t.waiting[i] = .Some(move outcome)
+            t.settle(paths, json)
+        }
+    }
+}
+
+/// What became of one of several pictures.
+priv enum Outcome {
+    Done { squeezed: Squeezed }
+    Failed { why: str }
+    /// Already one of [[fit]]'s files.
+    Skipped
+}
+
+priv fn squeeze(original: str, at_least: f64) -> Outcome needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if original.ends_with(".fit.jpg") { return .Skipped }
+    try { .Done { squeezed: Squeezed.new(original, beside(original), at_least)? } } catch {
+        Unfit { why } => .Failed { why }
+        std.sys.IoError { path, kind } => .Failed { why: io_trouble(original, path, kind) }
+        lacra.Unreadable { path, why } => .Failed { why: unreadable(path, why) }
+        lacra.Mismatch.Size | lacra.Mismatch.Sizes { .. } | lacra.Mismatch.TooSmall => .Failed { why: "$original: images must be at least 8x8" }
+        lacra.Mismatch.NotFinite => .Failed { why: "$original: float samples must be finite" }
+    }
+}
+
+/// A file written in this run, and the picture it was made from.
+priv struct Made { id: std.sys.FileId, from: str }
+
+/// Finished pictures, which are written and reported in the order given.
+priv struct Tray {
+    waiting: Vec<Option<Outcome>>,
+    /// One for each picture reported.
+    entries: Vec<str>,
+    made: Vec<Made>,
+    failed: bool,
+    /// Standard output stopped taking lines.
+    broken: Option<std.sys.IoError>,
+}
+
+/// Writes and reports every picture whose turn has come.
+priv fn Tray.settle(mut t: Tray, paths: [str], json: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    while t.entries.len() < paths.len() {
+        let path = paths[t.entries.len()].clone()
+        let .Some(outcome) = std.mem.take(mut t.waiting[t.entries.len()]) else { return }
+        match move outcome {
+            .Done { squeezed } => {
+                let why = t.keep(squeezed)
+                if why is .Some(why) {
+                    t.failed = true
+                    give_up(path, why, mut t.entries)
+                } else {
+                    if !json { std.sys.Stdio.write_out("${squeezed.fitted.line()}\n") catch { e => t.broken = .Some(e) } }
+                    t.entries.push(std.json.encode(squeezed.fitted))
+                }
+            }
+            .Failed { why } => {
+                t.failed = true
+                give_up(path, why, mut t.entries)
+            }
+            .Skipped => {
+                let why = "$path ends in .fit.jpg; skipped"
+                std.sys.Stdio.eprintln("lacra: $why")
+                t.entries.push(std.json.encode(Skipped { path, skipped: why }))
+            }
+        }
+    }
+}
+
+/// Writes the JPEG, if it is worth writing. Returns why it couldn't.
+priv fn Tray.keep(mut t: Tray, s: Squeezed) -> Option<str> needs { std.sys.Fs } {
+    let path = s.fitted.path
+    let .Some(output) = s.fitted.output else { return .None }
+    // Going by the file and not its name sees through links, `./` and disks that ignore case.
+    if file_id(output) is .Some(id) {
+        for m in t.made { if m.id == id { return .Some("$path would overwrite $output, already written from ${m.from}") } }
+    }
+    std.sys.Fs.write(output, s.jpeg) catch { std.sys.IoError { path: at, kind } => return .Some(io_trouble(path, at, kind)) }
+    if file_id(output) is .Some(id) { t.made.push(Made { id, from: path.clone() }) }
+    .None
+}
+
+priv fn file_id(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    stat.file_id()
+}
+
+/// `photo.png` becomes `photo.fit.jpg`.
+priv fn beside(path: str) -> str {
+    std.path.with_extension(path, "fit.jpg") ?? "$path.fit.jpg"
+}
+
+/// A size in at most four characters, the way `du -h` writes it: 632B, 9.4K, 378K, 1.1M.
+priv fn size(bytes: u64) -> str {
+    if bytes < 1000 { return "${bytes}B" }
+    let n = bytes.to_f64() / 1024.0
+    if n < 999.5 { "${short(n)}K" } else { "${short(n / 1024.0)}M" }
+}
+
+priv fn short(n: f64) -> str { std.text.fmt_f64_fixed(n, if n < 9.95 { 1 } else { 0 }) }
+
+priv fn right(s: str, width: u64) -> str {
+    let out = ""
+    std.text.push_pad_start(mut out, s, width, std.text.Char(' '))
+    out
+}
+
+test "a size takes four characters at most" {
+    let sizes = [size(b) for b in [632u64, 1000, 10_188, 10_189, 387_379, 1_023_487, 1_023_488, 1_148_209, 10_485_760]]
+    assert std.text.join(sizes, " ") == "632B 1.0K 9.9K 10K 378K 999K 1.0M 1.1M 10M"
+}
+
+test "fit's rows line up" {
+    let made = Fitted { path: "a.png", output: .Some("a.fit.jpg"), bytes_before: 1000, bytes_after: 85, quality: 60, subsampling: "4:2:0", score: 70.046 }
+    let bigger = Fitted { path: "b.png", output: .Some("b.fit.jpg"), bytes_before: 1000, bytes_after: 1120, quality: 60, subsampling: "4:2:0", score: 91.0 }
+    let kept = Fitted { path: "c.jpg", output: .None, bytes_before: 20_480, bytes_after: 30_000, quality: 60, subsampling: "4:2:0", score: 80.5 }
+    assert made.line() == " 85B -91% 70.05 a.fit.jpg"
+    assert bigger.line() == "1.1K +12% 91.00 b.fit.jpg"
+    assert kept.line() == " 20K kept     - c.jpg"
+}

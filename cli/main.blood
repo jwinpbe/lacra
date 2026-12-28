@@ -1,0 +1,491 @@
+/// The command line.
+namespace lacra.app
+
+/// Scores how close an image or video is to its original with SSIMULACRA 2 (100 is identical).
+@derive(cli.Command)
+@cli.Command(name: "lacra", version: "0.1.0", after_help: "Scores: 30 low quality, 50 medium, 70 high, 90 visually lossless, 100 identical.\n`lacra ORIGINAL COPY` prints just the score of two images, or compares two videos as `lacra video` does.\n`lacra ORIGINAL COPY...` prints a line for each copy of an image.\nExit status: 0, 1 on an error, 2 when a score is below --min-score or a distance above --max-distance.")
+pub enum Request {
+    /// Compare still images with an original of the same size.
+    Image {
+        /// Original unmodified image
+        @cli.Command(positional: true)
+        source: str,
+        /// Distorted image
+        @cli.Command(positional: true)
+        distorted: str,
+        /// More distorted images, each scored against the same original
+        @cli.Command(positional: true)
+        more: Vec<str>,
+        /// Ignore embedded colour profiles and read samples as sRGB
+        no_icc: bool,
+        /// Exit with status 2 when a score is below this
+        min_score: Option<f64>,
+        /// Print JSON instead of text: an object for one copy, an array for several
+        json: bool,
+    }
+    /// Draw where a copy of an image, or a video's worst frame, went wrong: gray is fine, red is worse, white is worst.
+    Heat {
+        /// Original unmodified image or video
+        @cli.Command(positional: true)
+        source: str,
+        /// Distorted image or video
+        @cli.Command(positional: true)
+        distorted: str,
+        /// Where the PNG goes; `heat.png` by default
+        @cli.Command(short: "o")
+        output: Option<str>,
+        /// Score and draw only this frame of the videos, counting from 0
+        frame: Option<u64>,
+        /// Exit with status 2 when the image or any frame scores below this
+        min_score: Option<f64>,
+        /// Ignore embedded colour profiles and read samples as sRGB
+        no_icc: bool,
+        /// Print one JSON object instead of text
+        json: bool,
+    }
+    /// Find the worst visible spot with Butteraugli: 0 is identical, under 1 is hard to see.
+    Butteraugli {
+        /// Original unmodified image
+        @cli.Command(positional: true)
+        source: str,
+        /// Distorted image
+        @cli.Command(positional: true)
+        distorted: str,
+        /// Exit with status 2 when the distance is above this
+        max_distance: Option<f64>,
+        /// Also draw where the damage is, as a PNG here
+        @cli.Command(short: "o")
+        output: Option<str>,
+        /// Ignore embedded colour profiles and read samples as sRGB
+        no_icc: bool,
+        /// Print one JSON object instead of text
+        json: bool,
+    }
+    /// Find the smallest JPEG that meets a target score, for each image.
+    Fit {
+        /// Image to shrink
+        @cli.Command(positional: true)
+        original: str,
+        /// More images to shrink; files ending in `.fit.jpg` are skipped
+        @cli.Command(positional: true)
+        more: Vec<str>,
+        /// Output path for a single image; defaults to `.fit.jpg` beside the input
+        @cli.Command(short: "o")
+        output: Option<str>,
+        /// Lowest score to accept, 80 by default
+        score: Option<f64>,
+        /// Print JSON instead of text: an object for one picture, an array for several
+        json: bool,
+    }
+    /// Compare two videos frame by frame.
+    Video {
+        /// Original unmodified video: Y4M or `-` directly, `.vpy` with vspipe, the rest with ffmpeg
+        @cli.Command(positional: true)
+        source: str,
+        /// Distorted video
+        @cli.Command(positional: true)
+        distorted: str,
+        /// Exit with status 2 when any frame scores below this
+        min_score: Option<f64>,
+        /// Print one JSON object, with every frame's score, instead of text
+        json: bool,
+        /// Frames to score at once; one per core by default
+        @cli.Command(short: "f")
+        frame_threads: Option<u64>,
+        /// Frames to skip at the start
+        skip_frames: Option<u64>,
+        /// Maximum frames to compare
+        frames: Option<u64>,
+        /// Compare every Nth frame
+        @cli.Command(short: "i")
+        increment: Option<u64>,
+        /// Write a graph of the scores to an SVG file
+        @cli.Command(short: "g")
+        graph: bool,
+        /// Also draw where the worst frame went wrong, as a PNG here
+        heat: Option<str>,
+        /// Print the score of every frame
+        @cli.Command(short: "v")
+        verbose: bool,
+        /// Source colour matrix, if not as the file is tagged
+        src_matrix: Option<str>,
+        /// Source transfer characteristics, if not as tagged
+        src_transfer: Option<str>,
+        /// Source colour primaries, if not as tagged
+        src_primaries: Option<str>,
+        /// The source uses the full range of values
+        src_full_range: bool,
+        /// Distorted colour matrix, if not as the file is tagged
+        dst_matrix: Option<str>,
+        /// Distorted transfer characteristics, if not as tagged
+        dst_transfer: Option<str>,
+        /// Distorted colour primaries, if not as tagged
+        dst_primaries: Option<str>,
+        /// The distorted video uses the full range of values
+        dst_full_range: bool,
+    }
+}
+
+/// `lacra ORIGINAL COPY...`, which has no subcommand to hang its arguments on.
+@derive(cli.Command)
+@cli.Command(name: "lacra")
+priv struct Bare {
+    @cli.Command(positional: true)
+    source: str,
+    @cli.Command(positional: true)
+    distorted: str,
+    @cli.Command(positional: true)
+    more: Vec<str>,
+    min_score: Option<f64>,
+    json: bool,
+}
+
+/// Whether the command line is two or more paths and at most a threshold and `--json`. Everything
+/// after `--` is a path, even when it looks like a flag or a command.
+priv fn is_bare(args: [str]) -> bool {
+    let paths: Vec<str> = []
+    let (value, only_paths, command) = (false, false, false)
+    for a in args {
+        if only_paths {
+            paths.push(a.clone())
+        } else if value {
+            value = false
+        } else if a == "--" {
+            only_paths = true
+        } else if a == "--min-score" {
+            value = true
+        } else if a != "--json" && !a.starts_with("--min-score=") {
+            if a.starts_with("-") && a != "-" { return false }
+            if paths.is_empty() { command = a == "image" || a == "heat" || a == "butteraugli" || a == "fit" || a == "video" }
+            paths.push(a.clone())
+        }
+    }
+    paths.len() >= 2 && !command
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks, LiveTimer } {
+        // The two files compared, for the size error to name.
+        let pair = ("", "")
+        try {
+            if is_bare(args) {
+                let Bare { source, distorted, more, min_score, json } = cli.parse<Bare>(args)?
+                check_limit("--min-score", min_score)?
+                pair = (source.clone(), distorted.clone())
+                if !more.is_empty() { return score_copies(source, distorted, more, true, min_score, json)? }
+                if are_videos(source, distorted) {
+                    return score_video(source, distorted, (lacra.ColourNames {}, lacra.ColourNames {}), lacra.Plan {}, min_score, json, false, .None)?
+                }
+                return score_copy(source, distorted, true, min_score, json, "")?
+            }
+            match cli.parse<Request>(args)? {
+                .Image { source, distorted, more, no_icc, min_score, json } => {
+                    check_limit("--min-score", min_score)?
+                    pair = (source.clone(), distorted.clone())
+                    if more.is_empty() { score_copy(source, distorted, !no_icc, min_score, json, "Score: ")? } else { score_copies(source, distorted, more, !no_icc, min_score, json)? }
+                }
+                .Heat { source, distorted, output, frame, min_score, no_icc, json } => {
+                    check_limit("--min-score", min_score)?
+                    pair = (source.clone(), distorted.clone())
+                    run_heat(source, distorted, output, frame, min_score, no_icc, json)?
+                }
+                .Butteraugli { source, distorted, max_distance, output, no_icc, json } => {
+                    check_limit("--max-distance", max_distance)?
+                    pair = (source.clone(), distorted.clone())
+                    run_butteraugli(source, distorted, max_distance, output, no_icc, json)?
+                }
+                .Fit { original, more, output, score, json } => {
+                    check_limit("--score", score)?
+                    if more.is_empty() { fit(original, output, score ?? 80.0, json)? } else if output is .Some(_) { complain("-o writes a single file and cannot be used with multiple inputs") } else { fit_several(original, more, score ?? 80.0, json)? }
+                }
+                .Video {
+                    source, distorted, min_score, json, frame_threads, skip_frames, frames, increment, graph: wants_graph, heat, verbose,
+                    src_matrix, src_transfer, src_primaries, src_full_range,
+                    dst_matrix, dst_transfer, dst_primaries, dst_full_range,
+                } => {
+                    check_limit("--min-score", min_score)?
+                    pair = (source.clone(), distorted.clone())
+                    let plan = lacra.Plan {
+                        threads: frame_threads,
+                        skip: skip_frames ?? 0,
+                        step: std.num.max(increment ?? 1, 1),
+                        limit: frames,
+                        // The JSON already holds every frame, and nothing else may share its stream.
+                        verbose: verbose && !json,
+                    }
+                    let colours = (
+                        lacra.ColourNames { matrix: src_matrix ?? "", transfer: src_transfer ?? "", primaries: src_primaries ?? "", full_range: src_full_range },
+                        lacra.ColourNames { matrix: dst_matrix ?? "", transfer: dst_transfer ?? "", primaries: dst_primaries ?? "", full_range: dst_full_range },
+                    )
+                    score_video(source, distorted, colours, plan, min_score, json, wants_graph, heat)?
+                }
+            }
+        } catch {
+            std.sys.IoError { path, kind } => complain("$path: $kind")
+            lacra.Unreadable { path, why } => complain(unreadable(path, why))
+            NotFinite { flag } => complain("$flag must be a finite number")
+            lacra.Mismatch.Sizes { original, copy } => complain(sizes(pair.0, original, pair.1, copy))
+            lacra.Mismatch.Size => complain("inputs differ in size")
+            lacra.Mismatch.TooSmall => complain("images must be at least 8x8")
+            lacra.Mismatch.NotFinite => complain("float samples must be finite")
+            lacra.UnknownColour { kind, name } => complain("unknown $kind '$name'")
+            image.Error.PixelLimit { .. } => complain("image is too large to encode as PNG")
+            image.Error.Malformed | image.Error.Unsupported => complain("could not encode PNG")
+            // Status 2 means a low score here, so a refused command line is an ordinary error.
+            u => std.num.min(cli.report(u), 1)
+        }
+    }
+}
+
+priv fn run_heat(
+    source: str, distorted: str, output: Option<str>, frame: Option<u64>,
+    min_score: Option<f64>, no_icc: bool, json: bool,
+) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, lacra.Timer, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch, lacra.UnknownColour, image.Error }
+{
+    let path = output ?? "heat.png"
+    let videos = are_videos(source, distorted)
+    if videos && no_icc { return complain("--no-icc is for images") }
+    if !videos && frame is .Some(_) { return complain("--frame is for videos") }
+    let as_tagged = (lacra.ColourNames {}, lacra.ColourNames {})
+    if videos && lacra.is_stdin(source) && lacra.is_stdin(distorted) { return complain("only one of the videos can be standard input") }
+    if videos && frame is .None { return score_video(source, distorted, as_tagged, lacra.Plan {}, min_score, json, false, .Some(path.clone()))? }
+    check_writable(path)?
+    let heat = if frame is .Some(n) {
+        let (_, drawn) = lacra.heat_videos(source, distorted, as_tagged.0, as_tagged.1, lacra.Plan { skip: n, limit: .Some(1) })?
+        drawn ?? return complain("the videos have no frame $n to compare")
+    } else {
+        lacra.heat_files(source, distorted, !no_icc)?
+    }
+    std.sys.Fs.write(path, heat.png()?)?
+    let out = if json {
+        std.json.encode(HeatScore { score: heat.score, heat: path.clone() })
+    } else {
+        "Score: ${std.text.fmt_f64_fixed(heat.score, 8)}\nHeat written to $path"
+    }
+    std.sys.Stdio.write_out("$out\n")?
+    gate(heat.score, min_score)
+}
+
+priv fn run_butteraugli(
+    source: str, distorted: str, max_distance: Option<f64>, output: Option<str>, no_icc: bool, json: bool,
+) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch, image.Error }
+{
+    if output is .Some(path) { check_writable(path)? }
+    let butter = lacra.butter_files(source, distorted, !no_icc, output is .Some(_))?
+    if output is .Some(path) { std.sys.Fs.write(path, butter.png()?)? }
+    let (distance, norm3) = (butter.distance, butter.norm3)
+    let out = if json {
+        std.json.encode(Distance { distance, norm3 })
+    } else {
+        "Distance: ${std.text.fmt_f64_fixed(distance, 8)}\n3-norm: ${std.text.fmt_f64_fixed(norm3, 8)}"
+    }
+    std.sys.Stdio.write_out("$out\n")?
+    gate(-distance, if max_distance is .Some(m) { .Some(-m) } else { .None })
+}
+
+priv fn score_copy(source: str, copy: str, managed: bool, min_score: Option<f64>, json: bool, label: str) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch }
+{
+    let score = lacra.score_files(source, copy, managed)?
+    let out = if json { std.json.encode(ImageScore { score }) } else { "$label${std.text.fmt_f64_fixed(score, 8)}" }
+    std.sys.Stdio.write_out("$out\n")?
+    gate(score, min_score)
+}
+
+/// Whether to compare two files as videos. One that can't be told, such as a pipe, goes with the other.
+priv fn are_videos(source: str, copy: str) -> bool needs { std.sys.Fs } {
+    let a: Option<bool> = if source == "-" { .Some(true) } else { lacra.is_video(source) }
+    let b: Option<bool> = if copy == "-" { .Some(true) } else { lacra.is_video(copy) }
+    (a ?? b ?? false) && (b ?? true)
+}
+
+/// Compares two videos and reports. `heat` is where a picture of the worst frame goes.
+priv fn score_video(
+    source: str, distorted: str, colours: (lacra.ColourNames, lacra.ColourNames), plan: lacra.Plan,
+    min_score: Option<f64>, json: bool, wants_graph: bool, heat: Option<str>,
+) -> u8
+    needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.sys.Clock, lacra.Timer, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch, lacra.UnknownColour, image.Error }
+{
+    if lacra.is_stdin(source) && lacra.is_stdin(distorted) { return complain("only one of the videos can be standard input") }
+    if heat is .Some(path) { check_writable(path)? }
+    let picture: Option<str> = if wants_graph { .Some(claim_graph()?) } else { .None }
+    let scores = {
+        errdefer drop_graph(picture)
+        let (scores, drawn): (Vec<f64>, Option<lacra.Heat>) = if heat is .Some(_) {
+            lacra.heat_videos(source, distorted, colours.0, colours.1, plan)?
+        } else {
+            (lacra.score_videos(source, distorted, colours.0, colours.1, plan)?, .None)
+        }
+        if picture is .Some(path) && !scores.is_empty() { std.sys.write_text(path, graph(scores, plan.skip, plan.step))? }
+        if heat is .Some(path) && drawn is .Some(map) { std.sys.Fs.write(path, map.png()?)? }
+        scores
+    }
+    if scores.is_empty() {
+        drop_graph(picture)
+        return complain("no frames to compare")
+    }
+    emit_video_report(summarize(scores, plan.skip, plan.step, min_score, heat), min_score, json, plan.verbose, picture)?
+}
+
+priv fn emit_video_report(summary: Summary, min_score: Option<f64>, json: bool, verbose: bool, picture: Option<str>) -> u8
+    needs { std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError }
+{
+    let low = summary.failed is .Some(failed) && !failed.is_empty()
+    let red = low && std.sys.Stdio.is_tty(if json { 2 } else { 1 }) && (std.sys.Env.var("NO_COLOR") ?? "") == ""
+    if json {
+        std.sys.Stdio.write_out("${std.json.encode(summary)}\n")?
+        if picture is .Some(path) { std.sys.Stdio.eprintln("Graph written to $path") }
+        if min_score is .Some(min) && summary.failed is .Some(failed) {
+            for line in failures(failed, min) { std.sys.Stdio.eprintln(if red { "\x1b[31mlacra: $line\x1b[0m" } else { "lacra: $line" }) }
+        }
+    } else {
+        let text = report(summary, min_score, verbose, picture)
+        let end = text.find("\n") ?? text.len()
+        if verbose { std.sys.Stdio.write_out("\n")? }
+        std.sys.Stdio.write_out(if red { "\x1b[31m${text[0..end]}\x1b[0m${text[end..]}" } else { text })?
+    }
+    if low { 2 } else { 0 }
+}
+
+/// Copies held in memory at a time.
+priv const AT_ONCE: u64 = 4
+
+/// Scores several copies in the order given. One that can't be scored is complained about and
+/// doesn't stop the rest.
+priv fn score_copies(source: str, first: str, more: [str], managed: bool, min_score: Option<f64>, json: bool) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, lacra.Unreadable, lacra.Mismatch }
+{
+    let original = lacra.Master.open(source, managed)?
+    let copies: Vec<str> = [first.clone()]
+    for path in more { copies.push(path.clone()) }
+    let entries: Vec<str> = []
+    let (failed, low) = (false, false)
+    while entries.len() < copies.len() {
+        // Decoding is the slow half and mostly runs on one thread, so a few copies do it at once.
+        let from = entries.len()
+        let opened = std.tasks.for_n_bounded(std.num.min(copies.len() - from, AT_ONCE), AT_ONCE) { i => open_copy(original, source, copies[from + i]) }
+        for next in move opened {
+            let path = copies[entries.len()].clone()
+            match move next {
+                .Ok(copy) => {
+                    let score = original.score(move copy)?
+                    if gate(score, min_score) != 0 { low = true }
+                    if !json { std.sys.Stdio.write_out("${std.text.fmt_f64_fixed(score, 8)}  $path\n")? }
+                    entries.push(std.json.encode(CopyScore { path, score }))
+                }
+                .Err(why) => {
+                    failed = true
+                    give_up(path, why, mut entries)
+                }
+            }
+        }
+    }
+    if json { std.sys.Stdio.write_out("${json_array(entries)}\n")? }
+    if failed { 1 } else if low { 2 } else { 0 }
+}
+
+/// A copy ready to score, or what to complain about.
+priv fn open_copy(master: lacra.Master, source: str, copy: str) -> Result<lacra.Opened, str>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+{
+    try { .Ok(master.load(copy)?) } catch {
+        std.sys.IoError { path, kind } => .Err(io_trouble(copy, path, kind))
+        lacra.Unreadable { path, why } => .Err(unreadable(path, why))
+        lacra.Mismatch.Sizes { original, copy: size } => .Err(sizes(source, original, copy, size))
+        lacra.Mismatch.Size | lacra.Mismatch.TooSmall => .Err("$copy: images must be at least 8x8")
+        lacra.Mismatch.NotFinite => .Err("$copy: float samples must be finite")
+    }
+}
+
+/// Complains about one of several pictures, and keeps its place in the JSON.
+priv fn give_up(path: str, why: str, mut entries: Vec<str>) needs { std.sys.Stdio } {
+    let _ = complain(why)
+    entries.push(std.json.encode(Failed { path: path.clone(), error: why.clone() }))
+}
+
+priv fn json_array(entries: Vec<str>) -> str { "[${std.text.join(entries, ",")}]" }
+
+/// Names the picture as well when the trouble is with another file, such as a missing ffmpeg.
+priv fn io_trouble(picture: str, path: str, kind: std.sys.IoKind) -> str {
+    if path == picture { "$path: $kind" } else { "$picture: $path: $kind" }
+}
+
+/// A lost rotation shows here as the same two numbers swapped.
+priv fn sizes(source: str, original: (u64, u64), copy: str, size: (u64, u64)) -> str {
+    "$source is ${original.0}x${original.1} and $copy is ${size.0}x${size.1}"
+}
+
+priv fn unreadable(path: str, why: lacra.BadPicture) -> str {
+    match why {
+        .Damaged => "$path is damaged or in the wrong format"
+        .Unsupported => "$path uses an unsupported format"
+        .Piped => "$path is not Y4M; only Y4M video can be read from a pipe, so save it to a file first"
+        .Video => "$path is a video; to compare two, use `lacra video ORIGINAL COPY`"
+    }
+}
+
+priv layer LiveTimer: lacra.Timer needs { std.sys.Clock } {
+    fn now() -> u64 { std.sys.Clock.now() }
+}
+
+/// Fails if a picture can't go to `path`, which is written beside it and then moved there.
+priv fn check_writable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(there) && there.kind is .Dir {
+        fail std.sys.IoError { path: path.clone(), kind: .IsDir }
+    }
+    let dir = try { std.path.parent(path)? } catch { std.NotFound => fail std.sys.IoError { path: path.clone(), kind: .NotFound } }
+    let beside = std.path.join(dir, ".lacra-try")
+    try {
+        std.sys.Fs.close(std.sys.Fs.open(beside, .CreateNew)?)?
+        std.sys.Fs.remove(beside)?
+    } catch { std.sys.IoError { kind, .. } => if !(kind is .Exists) { fail std.sys.IoError { path: path.clone(), kind } } }
+}
+
+/// Makes an empty file for the graph, so that a folder that can't be written to is known before
+/// the videos are scored, and no other run takes the name.
+priv fn claim_graph() -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let stem = "lacra-video-${std.sys.Clock.wall().ns / 1_000_000_000}"
+    let path = "$stem.svg"
+    let n: u64 = 1
+    loop {
+        let kind = try {
+            std.sys.Fs.close(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?)?
+            return path
+        } catch { std.sys.IoError { kind, .. } => kind }
+        if !(kind is .Exists) { fail std.sys.IoError { path, kind } }
+        n += 1
+        path = "$stem-$n.svg"
+    }
+}
+
+/// Takes back the empty file of [[claim_graph]].
+priv fn drop_graph(claimed: Option<str>) needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(path) = claimed else { return }
+    std.sys.Fs.remove(path) catch { std.sys.IoError { path: at, kind } => std.sys.Stdio.eprintln("lacra: $at: $kind") }
+}
+
+/// A limit that no score can be held to.
+priv struct NotFinite { flag: str }
+
+priv fn check_limit(flag: str, limit: Option<f64>) fails { NotFinite } {
+    if limit is .Some(n) && !std.f64.is_finite(n) { fail NotFinite { flag: flag.clone() } }
+}
+
+/// The exit status for a score held to a threshold. A score that isn't a number fails it.
+priv fn gate(score: f64, min: Option<f64>) -> u8 {
+    if min is .Some(m) && !(score >= m) { 2 } else { 0 }
+}
+
+priv fn complain(message: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("lacra: $message")
+    1
+}

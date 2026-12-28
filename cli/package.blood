@@ -1,0 +1,6 @@
+/// The `lacra` command-line tool for image and video quality scoring.
+Package {
+    name: "lacra.app"
+    entry: "lacra.app.main"
+    deps: [Dep { name: "lacra" }, Dep { name: "image", source: .Blood }]
+}

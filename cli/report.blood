@@ -1,0 +1,279 @@
+/// Summing up a video's scores, in text and as a graph.
+namespace lacra.app
+
+@derive(Copy, std.Json)
+priv struct ImageScore { score: f64 }
+
+/// One of several copies.
+@derive(std.Json)
+priv struct CopyScore { path: str, score: f64 }
+
+/// One of several pictures that nothing could be done with.
+@derive(std.Json)
+priv struct Failed { path: str, error: str }
+
+/// One of several pictures that was left alone on purpose.
+@derive(std.Json)
+priv struct Skipped { path: str, skipped: str }
+
+@derive(std.Json)
+priv struct HeatScore { score: f64, heat: str }
+
+@derive(Copy, std.Json)
+priv struct Distance { distance: f64, norm3: f64 }
+
+/// One compared frame, by its number in the video.
+@derive(Copy, std.Json)
+priv struct Scored { frame: u64, score: f64 }
+
+/// Compared frames in a row that scored too low, and the worst of them.
+@derive(Copy, std.Json)
+priv struct Stretch { first: u64, last: u64, worst: Scored }
+
+/// What a video's scores add up to.
+@derive(std.Json)
+priv struct Summary {
+    frames: Vec<Scored>,
+    mean: f64,
+    median: f64,
+    std_dev: f64,
+    percentile_5: f64,
+    percentile_95: f64,
+    worst: Scored,
+    /// The stretches under `--min-score`, when it was given.
+    @std.Json(omit_empty: true)
+    failed: Option<Vec<Stretch>>,
+    /// Where the worst frame's picture went, when one was asked for.
+    @std.Json(omit_empty: true)
+    heat: Option<str>,
+}
+
+/// Sums up the scores of the frames from `skip` on, `step` apart.
+priv fn summarize(scores: [f64], skip: u64, step: u64, min: Option<f64>, heat: Option<str>) -> Summary requires scores.len() > 0 {
+    let frames = [Scored { frame: skip + i * step, score: scores[i] } for i in 0..scores.len()]
+    let worst = frames[0]
+    for f in frames { if f.score < worst.score { worst = f } }
+    let sorted = [s for s in scores]
+    std.slice.sort_f64(mut sorted)
+    let n = sorted.len().to_f64()
+    let mean: f64 = 0.0
+    for s in sorted { mean += s / n }
+    let spread: f64 = 0.0
+    for s in sorted { spread += (s - mean) * (s - mean) }
+    let failed: Option<Vec<Stretch>> = if min is .Some(m) { .Some(stretches(frames, m)) } else { .None }
+    Summary {
+        frames: move frames,
+        mean,
+        median: quantile(sorted, 0.5),
+        // One frame has no spread, and the sample formula would divide nothing by nothing.
+        std_dev: if sorted.len() > 1 { std.f64.sqrt(spread / (n - 1.0)) } else { 0.0 },
+        percentile_5: quantile(sorted, 0.05),
+        percentile_95: quantile(sorted, 0.95),
+        worst,
+        failed,
+        heat: heat.clone(),
+    }
+}
+
+/// The stretches of `frames` that scored under `min`, in order.
+priv fn stretches(frames: [Scored], min: f64) -> Vec<Stretch> {
+    let found: Vec<Stretch> = []
+    let inside = false
+    for f in frames {
+        let low = gate(f.score, .Some(min)) != 0
+        if low && !inside {
+            found.push(Stretch { first: f.frame, last: f.frame, worst: f })
+        } else if low {
+            let i = found.len() - 1
+            found[i].last = f.frame
+            if f.score < found[i].worst.score { found[i].worst = f }
+        }
+        inside = low
+    }
+    found
+}
+
+/// Most stretches named in a report.
+priv const NAMED: u64 = 10
+
+priv fn worst_first(failed: [Stretch]) -> Vec<Stretch> {
+    let sorted: Vec<Stretch> = [s for s in failed]
+    sorted.sort_by { a, b => if a.worst.score < b.worst.score { .Less } else if a.worst.score > b.worst.score { .Greater } else { .Equal } }
+    sorted
+}
+
+/// Names the worst stretches in a sentence each, worst first, and counts the rest.
+priv fn failures(failed: [Stretch], min: f64) -> Vec<str> {
+    let sorted = worst_first(failed)
+    let shown = std.num.min(sorted.len(), NAMED)
+    let limit = ""
+    std.text.push_f64_shortest_compact(mut limit, min)
+    let lines: Vec<str> = []
+    for s in sorted[0..shown] {
+        let worst = rounded(s.worst.score, .Some(min))
+        lines.push(if s.first == s.last { "frame ${s.first} scored $worst, under $limit" } else { "frames ${s.first}-${s.last} scored under $limit, worst $worst at ${s.worst.frame}" })
+    }
+    let more = sorted.len() - shown
+    if more > 0 { lines.push("and $more more ${if more == 1 { "stretch" } else { "stretches" }} under $limit") }
+    lines
+}
+
+/// A score to two decimals, or as many more as it takes to land on its own side of `min`.
+priv fn rounded(score: f64, min: Option<f64>) -> str {
+    let .Some(m) = min else { return std.text.fmt_f64_fixed(score, 2) }
+    for digits in 2..8 {
+        let text = std.text.fmt_f64_fixed(score, digits)
+        if ((std.num.parse_f64(text) ?? score) < m) == (score < m) { return text }
+    }
+    std.text.fmt_f64_fixed(score, 8)
+}
+
+/// The report's first line: how the frames did against `min`, or how many there are.
+priv fn verdict(frames: [Scored], min: Option<f64>) -> str {
+    let n = frames.len()
+    let .Some(m) = min else { return "$n ${if n == 1 { "frame" } else { "frames" }}" }
+    let low: u64 = 0
+    for f in frames { if gate(f.score, min) != 0 { low += 1 } }
+    let limit = ""
+    std.text.push_f64_shortest_compact(mut limit, m)
+    let who = if n == 1 { "The only frame" } else if low == 0 || low == n { "All $n frames" } else { "$low of $n frames" }
+    if low == 0 { "$who reached $limit." } else { "$who scored under $limit." }
+}
+
+/// The closing report in text: the verdict, the scores, the stretches that failed when there is more
+/// to say about them, and the files that were written.
+priv fn report(s: Summary, min: Option<f64>, verbose: bool, graph: Option<str>) -> str {
+    let (mean, worst) = (rounded(s.mean, min), rounded(s.worst.score, min))
+    let wide = std.num.max(mean.len(), worst.len())
+    let mean = "Mean      ${right(mean, wide)}\n"
+    let worst = "Worst     ${right(worst, wide)}  frame ${s.worst.frame}\n"
+    let out = "${verdict(s.frames, min)}\n\n${if min is .Some(_) { "$worst$mean" } else { "$mean$worst" }}"
+    if verbose {
+        out.push("\n")
+        for (label, value) in [("Median", s.median), ("Std dev", s.std_dev), ("5th pct", s.percentile_5), ("95th pct", s.percentile_95)] {
+            out.push("${pad(label, 10)}${right(std.text.fmt_f64_fixed(value, 2), wide)}\n")
+        }
+    }
+    if s.failed is .Some(failed) && worth_listing(failed, s.frames) {
+        out.push("\n")
+        for line in stretch_table(failed, min) { out.push("$line\n") }
+    }
+    if s.heat.is_some() || graph.is_some() { out.push("\n") }
+    if s.heat is .Some(path) { out.push("Heat map  $path\n") }
+    if graph is .Some(path) { out.push("Graph     $path\n") }
+    out
+}
+
+/// The worst stretches in columns, worst first, and a count of the rest.
+priv fn stretch_table(failed: [Stretch], min: Option<f64>) -> Vec<str> {
+    let sorted = worst_first(failed)
+    let shown = sorted[0..std.num.min(sorted.len(), NAMED)]
+    let names = [if s.first == s.last { "frame ${s.first}" } else { "frames ${s.first}-${s.last}" } for s in shown]
+    let scores = [rounded(s.worst.score, min) for s in shown]
+    let (left, wide): (u64, u64) = (8, 0)
+    for name in names { left = std.num.max(left, name.len()) }
+    for score in scores { wide = std.num.max(wide, score.len()) }
+    let lines: Vec<str> = []
+    for i in 0..shown.len() {
+        let at = if shown[i].first == shown[i].last { "" } else { "  frame ${shown[i].worst.frame}" }
+        lines.push("${pad(names[i], left + 2)}${right(scores[i], wide)}$at")
+    }
+    if sorted.len() > NAMED { lines.push("and ${sorted.len() - NAMED} more") }
+    lines
+}
+
+/// Whether the verdict and the worst frame leave anything out about where a video failed.
+priv fn worth_listing(failed: [Stretch], frames: [Scored]) -> bool {
+    if failed.len() != 1 { return !failed.is_empty() }
+    let (from, to) = (failed[0].first, failed[0].last)
+    from != to && (from != frames[0].frame || to != frames[frames.len() - 1].frame)
+}
+
+/// `text` with spaces after it up to `wide` letters.
+priv fn pad(text: str, wide: u64) -> str {
+    let out = ""
+    std.text.push_pad_end(mut out, text, wide, std.text.Char(' '))
+    out
+}
+
+/// The median-unbiased quantile (Hyndman and Fan's type 8).
+priv fn quantile(sorted: [f64], p: f64) -> f64 requires sorted.len() > 0 {
+    let at = (sorted.len().to_f64() + 1.0 / 3.0) * p + 1.0 / 3.0
+    if at < 1.0 { return sorted[0] }
+    let i = at.to_u64()
+    if i >= sorted.len() { return sorted[sorted.len() - 1] }
+    sorted[i - 1] + (at - i.to_f64()) * (sorted[i] - sorted[i - 1])
+}
+
+/// The scores as an SVG area chart, 0 to 100 against the frame numbers from `skip`, `step` apart.
+priv fn graph(scores: [f64], skip: u64, step: u64) -> str {
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1500 1000\" font-family=\"sans-serif\" font-size=\"18\" fill=\"#fff\">\n"
+    out.push("<rect width=\"1500\" height=\"1000\" fill=\"#000\"/>\n<text x=\"750\" y=\"55\" font-size=\"44\" text-anchor=\"middle\">SSIMULACRA 2</text>\n")
+    for i in 0..=10 {
+        let y = 920 - i * 84
+        out.push("<path d=\"M80 ${y}H1470\" stroke=\"#fff\" stroke-opacity=\".25\"/><text x=\"70\" y=\"${y + 6}\" text-anchor=\"end\">${i * 10}</text>\n")
+    }
+    if scores.len() == 1 {
+        let y = std.text.fmt_f64_fixed(920.0 - 8.4 * std.f64.clamp(scores[0], 0.0, 100.0), 1)
+        out.push("<text x=\"775\" y=\"948\" text-anchor=\"middle\">$skip</text>\n<text x=\"775\" y=\"985\" text-anchor=\"middle\">Frame</text>\n")
+        out.push("<path d=\"M80 920L80.0 $y L1470.0 $y V920Z\" fill=\"#0ff\" fill-opacity=\".5\" stroke=\"#0ff\"/>\n</svg>\n")
+        return out
+    }
+    let last = scores.len() - 1
+    let ticks = std.num.min(last, 5)
+    for i in 0..=ticks {
+        let idx = last * i / ticks
+        let x = 80.0 + 1390.0 * idx.to_f64() / last.to_f64()
+        out.push("<text x=\"${std.text.fmt_f64_fixed(x, 1)}\" y=\"948\" text-anchor=\"middle\">${skip + idx * step}</text>\n")
+    }
+    out.push("<text x=\"775\" y=\"985\" text-anchor=\"middle\">Frame</text>\n<path d=\"M80 920")
+    for i in 0..scores.len() {
+        let x = 80.0 + 1390.0 * i.to_f64() / last.to_f64()
+        let y = 920.0 - 8.4 * std.f64.clamp(scores[i], 0.0, 100.0)
+        out.push("L${std.text.fmt_f64_fixed(x, 1)} ${std.text.fmt_f64_fixed(y, 1)}")
+    }
+    out.push("V920Z\" fill=\"#0ff\" fill-opacity=\".5\" stroke=\"#0ff\"/>\n</svg>\n")
+    out
+}
+
+test "quantiles interpolate between order statistics" {
+    let xs = [1.0f64, 2.0, 3.0, 4.0]
+    assert quantile(xs, 0.5) == 2.5
+    assert quantile(xs, 0.05) == 1.0
+    assert quantile(xs, 0.95) == 4.0
+}
+
+test "a summary numbers frames as they sit in the video" {
+    let s = summarize([90.0, 40.0, 70.0], 10, 5, .None, .None)
+    assert s.worst.frame == 15 && s.worst.score == 40.0
+    assert summarize([40.0], 0, 1, .None, .None).std_dev == 0.0
+}
+
+test "failures are stretches of compared frames, worst first" {
+    let s = summarize([69.999, 90.0, 40.0, 30.0, 30.0, 90.0, 10.0], 10, 5, .Some(70.0), .None)
+    let .Some(failed) = s.failed else { return assert false }
+    assert std.json.encode(failed) == r#"[{"first":10,"last":10,"worst":{"frame":10,"score":69.999}},{"first":20,"last":30,"worst":{"frame":25,"score":30.0}},{"first":40,"last":40,"worst":{"frame":40,"score":10.0}}]"#
+    assert std.text.join(failures(failed, 70.0), "; ") == "frame 40 scored 10.00, under 70; frames 20-30 scored under 70, worst 30.00 at 25; frame 10 scored 69.999, under 70"
+    let many = stretches([Scored { frame: i, score: if i % 2 == 0 { 0.0 } else { 100.0 } } for i in 0..22u64], 70.0)
+    assert failures(many, 70.0).len() == 11 && failures(many, 70.0)[10] == "and 1 more stretch under 70"
+}
+
+test "a report says how the frames did before it gives any numbers" {
+    let scores: Vec<f64> = [100.0, 40.0, 30.0, 100.0]
+    assert report(summarize(scores, 0, 1, .None, .None), .None, false, .None) == "4 frames\n\nMean      67.50\nWorst     30.00  frame 2\n"
+    assert report(summarize(scores, 0, 1, .Some(70.0), .Some("w.png")), .Some(70.0), false, .None)
+        == "2 of 4 frames scored under 70.\n\nWorst     30.00  frame 2\nMean      67.50\n\nframes 1-2  30.00  frame 2\n\nHeat map  w.png\n"
+    assert report(summarize([90.0, 95.0], 0, 1, .Some(90.0), .None), .Some(90.0), false, .None).starts_with("All 2 frames reached 90.\n")
+    // Every frame failed, so there is no stretch to look for.
+    assert !report(summarize([1.0, 2.0], 0, 1, .Some(90.0), .None), .Some(90.0), false, .None).contains("frames 0-1")
+    assert rounded(89.999, .Some(90.0)) == "89.999" && rounded(90.0, .Some(90.0)) == "90.00" && rounded(89.999, .None) == "90.00"
+}
+
+test "graph uses real frame numbers without duplicate ticks" {
+    let one = graph([80.0], 7, 3)
+    assert one.contains(">7</text>") && one.contains("L1470.0 248.0 V920Z") && !one.contains(">0</text>\n<text x=\"775\"")
+    let two = graph([80.0, 100.0], 1, 1)
+    assert two.contains(">1</text>") && two.contains(">2</text>") && !two.contains("y=\"948\" text-anchor=\"middle\">0</text>")
+    let stepped = graph([10.0, 20.0, 30.0, 40.0], 10, 5)
+    assert stepped.contains(">10</text>") && stepped.contains(">15</text>") && stepped.contains(">20</text>") && stepped.contains(">25</text>")
+}
