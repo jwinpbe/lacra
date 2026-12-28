@@ -1,0 +1,199 @@
+/// What the page calls. Lengths are canvas pixels.
+namespace moth
+
+/// Everything the painter keeps between frames.
+priv struct Painter {
+    drawer: Drawer, hulls: [Hull; 4], full: [Vec<bool>; 2], vessels: Vec<Vessel>, balls: Vec<Ball>,
+    /// The corners of every moth in the list: four wings, a body and four eyes each.
+    meshes: Vec<Mesh>, poses: Vec<Stance>,
+    /// The frame being painted: its pieces, nearest first, and the first free texel among the eyes.
+    slabs: Vec<Slab>, panes: Vec<Pane>, bends: Vec<Bend>, moths: Vec<(u64, u64, u64)>, eyes: u64,
+    /// The eyes in the store, and how many of them this frame has asked for.
+    gazes: Vec<Gaze>, gaze: u64,
+}
+priv const PARTS: u64 = 9
+
+/// Reads the printed sheet and the vessels, six numbers each, and returns a handle for the rest, or 0.
+@export("moth_open")
+pub fn open(file: [u8], vessels: [f32]) -> u64 {
+    try { std.hot.box_new(begin(file, vessels)?) } catch {
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => 0,
+    }
+}
+
+priv fn begin(file: [u8], vessels: [f32]) -> Painter fails { image.Error } {
+    let print = image.decode(file, image.Caps {})?
+    let drawer = Drawer { store: Vec.zeroed_u8(STORE_BYTES + BEYOND * 4), used: 0, sheets: [], turned: [], rolls: [], lay: [], left: 0, hems: [], broad: [] }
+    for layer in [FORE, HIND, BODY] { cut(mut drawer, print, layer) }
+    pair(mut drawer, 0, 1.0)
+    let hulls = [hull(drawer, drawer.sheets[0]), hull(drawer, drawer.sheets[1]), hull(drawer, drawer.sheets[2]), hull(drawer, drawer.sheets[3])]
+    let grown: Vec<Vessel> = []
+    for i in 0..vessels.len() / 6 {
+        let n = vessels[i * 6..i * 6 + 6]
+        grown.push(Vessel { x: n[0], y: n[1], nx: n[2], ny: n[3], width: n[4], age: n[5] })
+    }
+    let full = [printed(drawer.store.view_of(), drawer.sheets[0]), printed(drawer.store.view_of(), drawer.sheets[1])]
+    Painter {
+        drawer, hulls, full, vessels: grown, balls: [], meshes: [], poses: [],
+        slabs: [], panes: [], bends: [], moths: [], eyes: 0, gazes: [], gaze: 0,
+    }
+}
+
+/// Works out where the moths in the list land, [[POSE]] numbers each and the hindmost first. `room` gets the left, top,
+/// right and bottom they take up.
+@export("moth_pose")
+pub fn pose(handle: u64, list: [f32], mut room: [f32]) -> bool {
+    let .Some(p) = std.hot.try_box_take<Painter>(handle) else { return false }
+    defer std.hot.box_put(handle, move p)
+    arrange(mut p, list, mut room)
+}
+
+priv fn arrange(mut p: Painter, list: [f32], mut room: [f32]) -> bool {
+    p.poses.clear()
+    let (left, top, right, bottom): (f32, f32, f32, f32) = (1e9, 1e9, -1e9, -1e9)
+    for i in 0..list.len() / POSE {
+        let pose = read_pose(list[i * POSE..(i + 1) * POSE])
+        if !sane(pose) { continue }
+        let s = stand(pose)
+        let first = p.poses.len() * PARTS
+        p.poses.push(s)
+        if p.meshes.len() < first + PARTS {
+            p.meshes.reserve(first + PARTS - p.meshes.len())
+            while p.meshes.len() < first + PARTS { p.meshes.push(Mesh { nodes: [], ys: [0.0; 8], rows: 0, columns: 0 }) }
+        }
+        for w in 0..4 {
+            let (which, side) = WINGS[w]
+            lay(s, which, side, mut p.meshes[first + w])
+            eyelay(s, which, side, mut p.meshes[first + 5 + w])
+        }
+        lay(s, BODY, 1.0, mut p.meshes[first + 4])
+        for part in 0..5 {
+            let m = p.meshes.view_of()[first + part]
+            for n in m.nodes {
+                left = std.f32.min(left, n.x)
+                top = std.f32.min(top, n.y)
+                right = std.f32.max(right, n.x)
+                bottom = std.f32.max(bottom, n.y)
+            }
+        }
+    }
+    room[0] = left
+    room[1] = top
+    room[2] = right
+    room[3] = bottom
+    p.poses.len() > 0
+}
+
+/// Paints them, and the dust, seven numbers a speck. `out` gets the `w` by `h` pixels from `left`, `top` on: RGBA, not
+/// premultiplied. It has [[SPARE]] more bytes. The first `under` specks lie behind the moths.
+@export("moth_paint")
+pub fn paint(handle: u64, dust: [f32], under: u32, left: i32, top: i32, w: u32, h: u32, mut out: [u8]) -> bool {
+    let .Some(p) = std.hot.try_box_take<Painter>(handle) else { return false }
+    defer std.hot.box_put(handle, move p)
+    render(mut p, dust, under, left, top, w.to_u64(), h.to_u64(), mut out)
+}
+
+priv fn render(mut p: Painter, dust: [f32], under: u32, left: i32, top: i32, w: u64, h: u64, mut out: [u8]) -> bool {
+    if out.len() != w * h * 4 + SPARE { return false }
+    let (dx, dy) = (left.to_f32(), top.to_f32())
+    if tidy(mut p.drawer) {
+        p.balls.clear()
+        p.gazes.clear()
+    }
+    p.gaze = 0
+    for m in mut p.meshes {
+        for v in mut m.nodes {
+            v.x -= dx
+            v.y -= dy
+        }
+    }
+    p.slabs.clear()
+    p.panes.clear()
+    p.bends.clear()
+    p.moths.clear()
+    p.eyes = STORE - EYES
+    p.drawer.lay = std.mem.take(mut p.drawer.rolls)
+    p.drawer.left = 2
+    let i = p.poses.len()
+    while i > 0 {
+        i -= 1
+        p.poses[i].p.x -= dx
+        p.poses[i].p.y -= dy
+        p.drawer.rolls.push(p.poses[i].p.roll)
+        place(mut p, i, h.to_f32())
+        p.moths.push((p.panes.len(), p.slabs.len(), p.bends.len()))
+    }
+    let store = p.drawer.store.view_of()
+    let broad = p.drawer.broad.view_of()
+    let y: u64 = 0
+    while y < h {
+        let end = std.num.min(y + BAND, h)
+        wipe(mut out[y * w * 4..end * w * 4])
+        specks(mut out, w, (y, end), dust[under.to_u64() * 7..], dx, dy)
+        let from: (u64, u64, u64) = (0, 0, 0)
+        for to in p.moths {
+            for i in from.0..to.0 { if p.panes[i].first < end && p.panes[i].last > y { slide(mut out, w, y, end, mut p.panes[i], store, broad) } }
+            for i in from.1..to.1 { if p.slabs[i].first < end && p.slabs[i].last > y { weave(mut out, w, y, end, p.slabs[i], store, broad) } }
+            for i in from.2..to.2 { if p.bends[i].first < end && p.bends[i].last > y { swing(mut out, w, y, end, p.bends[i], p.meshes[p.bends[i].mesh], store, broad) } }
+            from = to
+        }
+        specks(mut out, w, (y, end), dust[0..under.to_u64() * 7], dx, dy)
+        finish(mut out[y * w * 4..end * w * 4 + SPARE])
+        y = end
+    }
+    true
+}
+
+priv fn specks(mut px: [u8], w: u64, rows: (u64, u64), dust: [f32], dx: f32, dy: f32) {
+    let i = dust.len() / 7
+    while i > 0 {
+        i -= 1
+        let n = dust[i * 7..i * 7 + 7]
+        dot(mut px, w, rows, n[0] - dx, n[1] - dy, n[2], (n[3], n[4], n[5]), n[6])
+    }
+}
+
+/// Lays one layer of a moth in each ink it needs, by whichever path fits its stance.
+priv fn lay_part(mut p: Painter, h: f32, s: Stance, which: u64, side: f32, mesh: u64, calm: bool, up: bool, grey: f32) {
+    for (tinted, share) in [(true, grey), (false, 1.0f32)] {
+        if tinted && grey == 0.0 || !tinted && grey == 1.0 { continue }
+        // The body lies flat in the wings' plane; wings take whichever path fits their stance.
+        if calm || which == BODY {
+            flat(mut p.panes, p.hulls, h, mut p.drawer, s, which, side, tinted, share)
+        } else if up {
+            bent(mut p.bends, h, mut p.drawer, s, which, mesh, p.meshes.view_of()[mesh], tinted, share)
+        } else {
+            layer(mut p.slabs, h, mut p.drawer, s, which, p.meshes.view_of()[mesh], p.full[which], tinted, share)
+        }
+    }
+}
+
+/// One moth, from the body back.
+priv fn place(mut p: Painter, i: u64, h: f32) {
+    let s = p.poses[i]
+    let first = i * PARTS
+    let shadow = s.p.shadow > 0.5
+    let grey = if shadow { 0.0f32 } else { std.f32.clamp(s.p.grey, 0.0, 1.0) }
+    let calm = still(s.p)
+    let up = upright(s)
+    lay_part(mut p, h, s, BODY, 1.0, first + 4, calm, up, grey)
+    if calm && together(s.p) && (shadow || (grey == 0.0 || grey == 1.0) && s.p.alpha == 1.0) {
+        for w in 0..2 {
+            if !shadow { for wing in [w, w + 2] { eye(mut p, h, s, wing, first + 5 + wing, grey == 1.0, 1.0, wing >= 2) } }
+            flat(mut p.panes, p.hulls, h, mut p.drawer, s, PAIR, WINGS[w].1, grey == 1.0, 1.0)
+        }
+        return
+    }
+    for part in 0..4 {
+        if !shadow {
+            // On its way between the two prints it is painted in both. The eyes go first, because they replace what lies under them.
+            if grey != 0.0 { eye(mut p, h, s, part, first + 5 + part, true, grey, false) }
+            if grey != 1.0 { eye(mut p, h, s, part, first + 5 + part, false, 1.0, false) }
+        }
+        let (which, side) = WINGS[part]
+        lay_part(mut p, h, s, which, side, first + part, calm, up, grey)
+    }
+}
+
+@inline(never)
+priv fn wipe(mut px: [u8]) { std.slice.fill(mut px, 0u8) }

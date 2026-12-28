@@ -1,0 +1,26 @@
+<body style="margin:0;background:#0e0e0e"><canvas id=c style="width:2240px;height:1680px"></canvas><script src="../docs/base.js"></script><script src="../docs/veins.js"></script><script src="../docs/wings.js"></script><script src="../docs/moth.js"></script><script>
+const W=1120,H=840,N=120,BAD=58,SUB=10,TAU=Math.PI*2
+const n=moths(document.getElementById('c'));n.dpr=1
+let s=5;const r=()=>{s=s*16807%2147483647;return s/2147483647}
+const out=document.createElement('canvas');out.width=W;out.height=H;const g=out.getContext('2d',{willReadFrequently:true})
+// The moon: an engraved disc, lit from the upper left.
+const moon=document.createElement('canvas');moon.width=W*2;moon.height=H*2;{const m=moon.getContext('2d');m.scale(2,2);m.fillStyle='#0e0e0e';m.fillRect(0,0,W,H)
+const cx=572,cy=418,R=352,crater=Array.from({length:26},()=>{const a=r()*TAU,d=Math.sqrt(r())*R*.95;return[cx+Math.cos(a)*d,cy+Math.sin(a)*d,12+r()*r()*85]})
+m.save();m.beginPath();m.arc(cx,cy,R,0,7);m.clip();for(let y=cy-R-3;y<cy+R+5;y+=5.6){const half=Math.sqrt(Math.max(0,R*R-(y-cy)**2))+30;for(let x=cx-half;x<cx+half;x+=3){
+let v=.6-.0013*(x-cx)-.0011*(y-cy);for(const[a,b,q]of crater){const d=Math.hypot(x-a,y-b)/q;if(d<1)v-=.24*(1-d*d*.6);else if(d<1.15)v+=.16}
+v+=.05*Math.sin(x*.045+y*.02)+.06*(r()-.5);v=Math.max(0,Math.min(1,v));
+m.fillStyle='#650a10';m.fillRect(x,y-v*2.8,3.2,v*5.6)}}m.restore()}
+const motes=Array.from({length:120},()=>({x:r()*W,y:r()*H,z:.7+r()*1.5,a:.25+r()*.6,p:r()*TAU,q:6+r()*16,k:r()<.5?1:-1}))
+const acc=new Float32Array(W*H*4)
+function pose(f){const w=TAU*f/N,a=3*w+Math.PI/2+.5,ph=a+.32*Math.sin(a)
+return{x:2*(560+34*Math.sin(w)),y:2*(446-20*Math.sin(a-.9)+14*Math.sin(w+1)),size:1.62,rest:.18,beat:.62,phase:ph,pitch:.16+.07*Math.sin(a+.4),yaw:.2*Math.sin(w+.5),roll:.075*Math.cos(w),look:[11*Math.sin(w+.6),6*Math.cos(w)],open:1}}
+const buf=new Uint8Array(W*2*H*2*4)
+function frame(f){acc.fill(0);const gl=n.gl
+for(let k=0;k<SUB;k++){const t=f+(k/SUB-.5)*.62;n.begin()
+n.specksAt(0,motes.map(m=>({x:2*(m.x+m.q*Math.cos(m.k*TAU*t/N+m.p)),y:2*(m.y+m.q*.7*Math.sin(m.k*TAU*t/N+m.p)),size:2*m.z,a:m.a})))
+n.moth(pose(t));gl.readPixels(0,0,W*2,H*2,gl.RGBA,gl.UNSIGNED_BYTE,buf)
+for(let y=0;y<H;y++){let i=y*W*4,A=(2*H-1-2*y)*W*8,B=A-W*8;for(let x=0;x<W;x++,i+=4,A+=8,B+=8)for(let c=0;c<4;c++)acc[i+c]+=buf[A+c]+buf[A+4+c]+buf[B+c]+buf[B+4+c]}}
+g.drawImage(moon,0,0,W,H);const im=g.getImageData(0,0,W,H),d=im.data,q=1/(SUB*4)
+for(let i=0;i<d.length;i+=4){const a=1-acc[i+3]*q/255;for(let c=0;c<3;c++)d[i+c]=d[i+c]*a+acc[i+c]*q}
+g.putImageData(im,0,0);return out.toDataURL()}
+</script>

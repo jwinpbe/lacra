@@ -1,0 +1,7 @@
+/// The moth, painted on the processor for browsers without WebGL.
+Package {
+    name: "moth"
+    deps: [Dep { name: "image", source: .Blood }]
+    caps: [.Fs, .Stdio, .Process, .Scheduler]
+    ffi: Ffi { symbols: ["moth_*"] }
+}

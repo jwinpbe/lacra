@@ -1,0 +1,330 @@
+/// The three printed layers of the moth, kept at every size they are painted at.
+///
+/// WebGL picks a mipmap for each pixel. Here whole columns of wing share one, so there are more of
+/// them: every step is 1/√2 as big, and the width shrinks on its own when a wing folds.
+namespace moth
+
+/// Where each layer sits in the 1024-unit sheet and on the moth, in moth units.
+@derive(Copy)
+priv struct Layer { x: f32, y: f32, w: f32, h: f32, ax: f32, ay: f32, lag: f32, eye: (f32, f32) }
+
+priv const FORE: u64 = 0
+priv const HIND: u64 = 1
+priv const BODY: u64 = 2
+/// The two wings of one side as one, for a moth that isn't beating.
+priv const PAIR: u64 = 3
+priv const LAYERS: [Layer; 4] = [
+    Layer { x: -4.0, y: -312.0, w: 536.0, h: 476.0, ax: 0.0, ay: 0.0, lag: 0.0, eye: (233.0, -75.0) },
+    Layer { x: -14.0, y: -84.0, w: 346.0, h: 436.0, ax: 536.0, ay: 0.0, lag: 0.45, eye: (153.0, 186.0) },
+    Layer { x: -212.0, y: -276.0, w: 424.0, h: 520.0, ax: 0.0, ay: 476.0, lag: 0.0, eye: (0.0, 0.0) },
+    Layer { x: -14.0, y: -312.0, w: 546.0, h: 664.0, ax: 0.0, ay: 0.0, lag: 0.0, eye: (0.0, 0.0) },
+]
+/// Clear texels around every layer, so that reading a texel's right and lower neighbour is safe.
+priv const PAD: u64 = 2
+/// Offset to the first texel's centre, which sits at a half.
+priv const ZERO: f32 = 1.5
+/// Texels to a moth unit in the printed sheet.
+priv const DENSE: f32 = 2.0
+
+/// How a layer is coloured: as printed, or in one tint. A `veil` below 1 is the alpha of a shadow
+/// whose two wings darken each other where they overlap, and a `gain` above 1 lights a tint up.
+/// One with `holes` leaves out the eyes, for a moth that shows what lies under it: nothing may shine through its lids.
+@derive(Copy, Eq)
+priv struct Ink { tinted: bool, r: f32, g: f32, b: f32, veil: f32, gain: f32, holes: bool }
+
+priv const PRINTED: Ink = Ink { tinted: false, r: 0.0, g: 0.0, b: 0.0, veil: 1.0, gain: 1.0, holes: false }
+
+/// Every sheet lies in one store of this many texels. Its size is a power of two that the compiler knows, so an index
+/// that is masked with it needs no check, and reading four texels costs four loads.
+priv const STORE: u64 = 1 << 25
+priv const STORE_BYTES: u64 = STORE * 4 + 16
+/// Texels at the end of the store that belong to the eyes of one frame.
+priv const EYES: u64 = 1 << 20
+/// Clear texels after the store, so that reading a row further down needs no check either.
+priv const BEYOND: u64 = 1 << 13
+
+/// A layer in one size and one ink: premultiplied RGBA from texel `at` of the store on. The texel at `(x + PAD, y + PAD)`
+/// covers the moth from `(x / su, y / sv)`.
+priv struct Sheet {
+    layer: u64, tall: u64, wide: u64, ink: Ink,
+    at: u64, stride: u64, rows: u64, su: f32, sv: f32,
+    /// Where its hems start in the drawer.
+    hem: u64,
+}
+priv fn cloth_of(s: Sheet) -> Cloth { Cloth { at: s.at, stride: s.stride, rows: s.rows, hem: s.hem } }
+
+/// A layer that already lies as a tilted moth wants it, so that the rows of the canvas run along its rows. The texel at
+/// `(x + PAD, y + PAD)` covers the moth from `(left + x / su, top + y / sv)`, after the roll.
+priv struct Turned { layer: u64, side: f32, roll: f32, tall: u64, sheet: Sheet, left: f32, top: f32 }
+
+/// Every sheet made so far.
+priv struct Drawer {
+    store: Vec<u8>, used: u64, sheets: Vec<Sheet>, turned: Vec<Turned>,
+    /// How the moths of this frame and of the last one lie, and how many layers may still be turned in this one.
+    rolls: Vec<f32>, lay: Vec<f32>, left: u64,
+    /// For every row of every sheet, the first and the last texel that can show, counting its neighbours.
+    hems: Vec<(f32, f32)>,
+    /// The same with the row above and the next two taken along.
+    broad: Vec<(f64, f64)>,
+}
+
+/// The size of a side `units` long, `step` halvings of the root of two down from the print.
+priv fn shrunk(units: f32, step: u64) -> u64 {
+    std.num.max((units * DENSE * std.f32.exp2(step.to_f32() * -0.5)).ceil().to_u64(), 1)
+}
+
+priv fn blank(mut d: Drawer, layer: u64, tall: u64, wide: u64, ink: Ink) -> Sheet {
+    let l = LAYERS[layer]
+    let w = shrunk(l.w, wide)
+    let h = shrunk(l.h, tall)
+    room(mut d, layer, tall, wide, ink, w, h, w.to_f32() / l.w, h.to_f32() / l.h)
+}
+priv fn room(mut d: Drawer, layer: u64, tall: u64, wide: u64, ink: Ink, w: u64, h: u64, su: f32, sv: f32) -> Sheet {
+    let stride = w + 2 * PAD
+    let rows = h + 2 * PAD
+    let at = d.used
+    d.used += stride * rows
+    std.slice.fill(mut d.store.items.slice_mut(at * 4, d.used * 4), 0u8)
+    Sheet { layer, tall, wide, ink, at, stride, rows, su, sv, hem: d.hems.len() }
+}
+
+/// Notes where each row's print starts and ends. A texel shows in the pixels around it, and a row in the ones above and below.
+priv fn hem(mut d: Drawer, s: Sheet) {
+    let edges: Vec<(u64, u64)> = []
+    for y in 0..s.rows {
+        let row = d.store.view_of()[(s.at + y * s.stride) * 4..(s.at + (y + 1) * s.stride) * 4]
+        let first: u64 = 0
+        while first < s.stride && row[first * 4 + 3] == 0 { first += 1 }
+        let last = s.stride
+        while last > first && row[last * 4 - 1] == 0 { last -= 1 }
+        edges.push((first, last))
+    }
+    for y in 0..s.rows {
+        let next = std.num.min(y + 1, s.rows - 1)
+        let first = std.num.min(edges[y].0, edges[next].0)
+        let last = std.num.max(edges[y].1, edges[next].1)
+        d.hems.push(if last > first { (first.to_f32() - 1.0, last.to_f32()) } else { (1e9, -1e9) })
+    }
+    broaden(mut d, s.hem)
+}
+
+/// Widens the hems of the sheet that got the last ones, from `first` on. The empty rows at its ends get those of the nearest row with
+/// print, because a slanting row of the canvas can start in one and still reach the print.
+priv fn broaden(mut d: Drawer, first: u64) {
+    let last = d.hems.len()
+    for r in first..last {
+        let (low, high): (f32, f32) = (1e9, -1e9)
+        for i in std.num.max(r, first + 1) - 1..std.num.min(r + 3, last) {
+            low = std.f32.min(low, d.hems[i].0)
+            high = std.f32.max(high, d.hems[i].1)
+        }
+        d.broad.push((low.to_f64(), high.to_f64()))
+    }
+    for r in first + 1..last { if d.broad[r].0 > d.broad[r].1 { d.broad[r] = d.broad[r - 1] } }
+    let r = last - 1
+    while r > first {
+        r -= 1
+        if d.broad[r].0 > d.broad[r].1 { d.broad[r] = d.broad[r + 1] }
+    }
+}
+
+/// How much of a wing is left at a point when its eye is cut out.
+@inline(always)
+priv fn rest(l: Layer, x: f32, y: f32, dense: f32) -> f32 { 1.0 - std.f32.clamp((59.5 - far(x - l.eye.0, (y - l.eye.1) * OVAL)) * dense + 0.5, 0.0, 1.0) }
+
+/// Lays the fore wing over the hind wing, at full size or, for a pair that shows what lies under it, at any other.
+priv fn pair(mut d: Drawer, tall: u64, veil: f32) {
+    let holes = veil < 1.0
+    let up = std.num.max(tall, 1) - 1
+    let wings = [fetch(mut d, HIND, up, up, PRINTED), fetch(mut d, FORE, up, up, PRINTED)]
+    let s = blank(mut d, PAIR, tall, tall, Ink { veil, holes, ..PRINTED })
+    let l = LAYERS[PAIR]
+    let size = d.store.len()
+    for i in wings {
+        let from = d.sheets[i]
+        let o = LAYERS[from.layer]
+        let px = d.store.items.slice_mut(0, size)
+        let left = ((o.x - l.x) * s.su).floor().to_u64()
+        let right = std.num.min(((o.x + o.w - l.x) * s.su).ceil().to_u64(), s.stride - 2 * PAD)
+        let top = ((o.y - l.y) * s.sv).floor().to_u64()
+        let bottom = std.num.min(((o.y + o.h - l.y) * s.sv).ceil().to_u64(), s.rows - 2 * PAD)
+        for y in top..bottom {
+            let v = ((y.to_f32() + 0.5) / s.sv + l.y - o.y) * from.sv + ZERO
+            for x in left..right {
+                let a = sample(px, from, ((x.to_f32() + 0.5) / s.su + l.x - o.x) * from.su + ZERO, v) * std.simd.f32x4.splat(if holes { veil * rest(o, (x.to_f32() + 0.5) / s.su + l.x, (y.to_f32() + 0.5) / s.sv + l.y, s.su) } else { veil })
+                if a.lane(3) == 0.0 { continue }
+                let to = (s.at + (y + PAD) * s.stride + x + PAD) * 4
+                put(a + texel(px, to) * std.simd.f32x4.splat(1.0 - a.lane(3) / 255.0), mut px, to)
+            }
+        }
+    }
+    hem(mut d, s)
+    d.sheets.push(move s)
+}
+
+/// Cuts a layer out of the decoded print.
+priv fn cut(mut d: Drawer, print: image.Image, layer: u64) {
+    let l = LAYERS[layer]
+    let s = blank(mut d, layer, 0, 0, PRINTED)
+    let from_x = (l.ax * DENSE).to_u64()
+    let from_y = (l.ay * DENSE).to_u64()
+    for y in 0..s.rows - 2 * PAD {
+        for x in 0..s.stride - 2 * PAD {
+            let from = ((from_y + y) * print.w.to_u64() + from_x + x) * 4
+            let to = (s.at + (y + PAD) * s.stride + x + PAD) * 4
+            let a = print.pixels[from + 3].to_u32()
+            for c in 0..3 { d.store[to + c] = ((print.pixels[from + c].to_u32() * a + 127) / 255).to_u8() }
+            d.store[to + 3] = a.to_u8()
+        }
+    }
+    hem(mut d, s)
+    d.sheets.push(move s)
+}
+
+@inline(always)
+priv fn texel(px: [u8], at: u64) -> simd<f32, 4> {
+    let v = std.simd.u32x4.splat(std.bytes.load_u32_le(px, at))
+    ((v >> std.simd.u32x4.from_array([0, 8, 16, 24])) & std.simd.u32x4.splat(255)).to_f32()
+}
+
+/// Writes a colour that lies between 0 and 255. Adding 2^23 rounds it and leaves the whole number in the lowest bits.
+@inline(always)
+priv fn put(v: simd<f32, 4>, mut px: [u8], at: u64) {
+    let t = [0u8; 16]
+    std.simd.f32x4.store(v + std.simd.f32x4.splat(8388608.0), mut t, 0)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), std.simd.u8x16.from_array([0, 4, 8, 12, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255])), mut t, 0)
+    std.bytes.store_u32_le_slice(mut px, at, std.bytes.load_u32_le(t, 0))
+}
+
+/// Averages `from` down to the size of `s`. Every texel counts by how much of it is covered.
+priv fn shrink(mut px: [u8], from: Sheet, s: Sheet) {
+    let w0 = from.stride - 2 * PAD
+    let h0 = from.rows - 2 * PAD
+    let w1 = s.stride - 2 * PAD
+    let h1 = s.rows - 2 * PAD
+    let row: Vec<simd<f32, 4>> = Vec.filled(w0, std.simd.f32x4.splat(0.0))
+    let across = w0.to_f32() / w1.to_f32()
+    let down = h0.to_f32() / h1.to_f32()
+    for y in 0..h1 {
+        for v in mut row { v = std.simd.f32x4.splat(0.0) }
+        let top = y.to_f32() * down
+        let bottom = top + down
+        let j = top.to_u64()
+        while j < h0 && j.to_f32() < bottom - 0.001 {
+            let part = std.simd.f32x4.splat((std.f32.min(bottom, j.to_f32() + 1.0) - std.f32.max(top, j.to_f32())) / down)
+            let at = (from.at + (j + PAD) * from.stride + PAD) * 4
+            let line = px[at..at + w0 * 4]
+            for x in 0..w0 { row[x] = row[x] + texel(line, x * 4) * part }
+            j += 1
+        }
+        for x in 0..w1 {
+            let left = x.to_f32() * across
+            let right = left + across
+            let sum = std.simd.f32x4.splat(0.0)
+            let i = left.to_u64()
+            while i < w0 && i.to_f32() < right - 0.001 {
+                sum = sum + row[i] * std.simd.f32x4.splat((std.f32.min(right, i.to_f32() + 1.0) - std.f32.max(left, i.to_f32())) / across)
+                i += 1
+            }
+            put(sum, mut px, (s.at + (y + PAD) * s.stride + x + PAD) * 4)
+        }
+    }
+}
+
+/// Prints `from` again in one colour.
+@overflow(wrap)
+priv fn tint(mut px: [u8], from: Sheet, s: Sheet) {
+    let ink = s.ink
+    let l = LAYERS[s.layer]
+    let k = std.simd.f32x4.from_array([ink.r, ink.g, ink.b, 1.0]) * std.simd.f32x4.splat(ink.gain)
+    for i in 0..s.stride * s.rows {
+        let at = (from.at + i) * 4
+        let a = px[at + 3].to_f32()
+        if a > 0.0 {
+            let lit = px[at].to_f32() * 0.45 + px[at + 1].to_f32() * 0.42 + px[at + 2].to_f32() * 0.13
+            let left = if ink.holes && s.layer != PAIR { rest(l, ((i % s.stride).to_f32() - ZERO) / s.su + l.x, ((i / s.stride).to_f32() - ZERO) / s.sv + l.y, s.su) } else { 1.0f32 }
+            put(std.simd.f32x4.min(std.simd.f32x4.from_array([lit, lit, lit, a]) * k * std.simd.f32x4.splat(left), std.simd.f32x4.splat(255.0)), mut px, (s.at + i) * 4)
+        }
+    }
+}
+
+/// The place in the drawer of a layer at one size and in one ink, made if it isn't there.
+priv fn fetch(mut d: Drawer, layer: u64, tall: u64, wide: u64, ink: Ink) -> u64 {
+    if (d.sheets.view_of().find_index { s => s.layer == layer && s.tall == tall && s.wide == wide && s.ink == ink }) is .Some(i) { return i }
+    if ink.veil != 1.0 && !ink.tinted {
+        pair(mut d, tall, ink.veil)
+        return d.sheets.len() - 1
+    }
+    // The width goes last, from the nearest one that is twice as wide where there is one.
+    let (up, over) = if ink.tinted { (tall, wide) } else {
+        if wide >= tall + 2 { (tall, wide - 2) } else {
+            if wide > tall { (tall, tall) } else { (std.num.max(tall, 2) - 2, std.num.max(tall, 2) - 2) }
+        }
+    }
+    let from = fetch(mut d, layer, up, over, if ink.tinted && layer != PAIR { PRINTED } else { Ink { veil: ink.veil, holes: ink.holes, ..PRINTED } })
+    let s = blank(mut d, layer, tall, wide, ink)
+    let size = d.store.len()
+    if ink.tinted { tint(mut d.store.items.slice_mut(0, size), d.sheets[from], s) } else { shrink(mut d.store.items.slice_mut(0, size), d.sheets[from], s) }
+    hem(mut d, s)
+    d.sheets.push(move s)
+    d.sheets.len() - 1
+}
+
+/// The place among the turned layers of one as printed. It is made when a moth has kept still for a frame, two of them a frame.
+priv fn turn(mut d: Drawer, layer: u64, side: f32, roll: f32, tall: u64) -> Option<u64> {
+    if (d.turned.view_of().find_index { t => t.layer == layer && t.side == side && t.roll == roll && t.tall == tall }) is .Some(i) { return .Some(i) }
+    if d.left == 0 || !d.lay.contains(roll) { return .None }
+    d.left -= 1
+    let up = std.num.max(tall, 1) - 1
+    let at = fetch(mut d, layer, up, up, PRINTED)
+    let from = d.sheets[at]
+    let l = LAYERS[layer]
+    let (sin, cos) = std.f32.sin_cos(roll)
+    let hinge = if layer == BODY { -1e9f32 } else { 8.0f32 }
+    let (left, right, top, bottom): (f32, f32, f32, f32) = (1e9, -1e9, 1e9, -1e9)
+    for r in 0..from.rows {
+        let edge = d.hems.view_of()[from.hem + r]
+        if edge.0 > edge.1 { continue }
+        let y = (r.to_f32() - ZERO) / from.sv + l.y
+        for u in [edge.0, edge.1] {
+            let x = side * std.f32.max((u - ZERO) / from.su + l.x, hinge)
+            left = std.f32.min(left, x * cos - y * sin)
+            right = std.f32.max(right, x * cos - y * sin)
+            top = std.f32.min(top, x * sin + y * cos)
+            bottom = std.f32.max(bottom, x * sin + y * cos)
+        }
+    }
+    let dense = DENSE * std.f32.exp2(tall.to_f32() * -0.5)
+    let w = ((right - left) * dense).ceil().to_u64() + 1
+    let h = ((bottom - top) * dense).ceil().to_u64() + 1
+    let s = room(mut d, layer, tall, tall, PRINTED, w, h, dense, dense)
+    let size = d.store.len()
+    let px = d.store.items.slice_mut(0, size)
+    for j in 0..h {
+        let y = top + (j.to_f32() + 0.5) / dense
+        for i in 0..w {
+            let x = left + (i.to_f32() + 0.5) / dense
+            let across = side * (x * cos + y * sin)
+            if across < hinge - 1.0 { continue }
+            let u = (across - l.x) * from.su + ZERO
+            let v = (y * cos - x * sin - l.y) * from.sv + ZERO
+            if u < 0.0 || v < 0.0 || u > (from.stride - 2).to_f32() || v > (from.rows - 2).to_f32() { continue }
+            put(sample(px, from, u, v) * std.simd.f32x4.splat(std.f32.clamp((across - hinge) * dense + 0.5, 0.0, 1.0)), mut px, (s.at + (j + PAD) * s.stride + i + PAD) * 4)
+        }
+    }
+    hem(mut d, s)
+    d.turned.push(Turned { layer, side, roll, tall, sheet: move s, left, top })
+    .Some(d.turned.len() - 1)
+}
+
+/// Makes room when the store has less than an eighth left: everything but the print goes.
+priv fn tidy(mut d: Drawer) -> bool {
+    if d.used + STORE / 8 + EYES <= STORE { return false }
+    d.sheets.truncate(4)
+    d.turned.clear()
+    let last = d.sheets.view_of()[3]
+    d.used = last.at + last.stride * last.rows
+    d.hems.truncate(last.hem + last.rows)
+    d.broad.truncate(last.hem + last.rows)
+    true
+}

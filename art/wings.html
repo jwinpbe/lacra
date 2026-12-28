@@ -1,0 +1,51 @@
+<canvas id=c></canvas><script>
+let s=7;const r=()=>{s=s+0x6D2B79F5|0;let t=Math.imul(s^s>>>15,1|s);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}
+const paper='#f3eddf',red='#b01018',black='#0e0e0e'
+const S=2
+// layer boxes in moth units: x,y,w,h ; placed in atlas (units)
+const box={fore:[-4,-312,536,476],hind:[-14,-84,346,436],body:[-212,-276,424,520]}
+const at={fore:[0,0],hind:[536,0],body:[0,476]}   // wide 882 x 996
+const c=document.getElementById('c');c.width=1024*S;c.height=1024*S;const g=c.getContext('2d')
+g.lineCap='butt'
+function line(x,y,X,Y,v,l){g.strokeStyle=v;g.lineWidth=l;g.beginPath();g.moveTo(x,y);g.lineTo(X,Y);g.stroke()}
+function layer(n,f){g.save();g.scale(S,S);g.translate(at[n][0]-box[n][0],at[n][1]-box[n][1]);g.beginPath();g.rect(...box[n]);g.clip();f();g.restore()}
+const H=[[10,298],[70,342],[113,330],[161,303],[212,284],[249,248],[287,207],[302,155],[316,90],[306,42],[290,-14],[200,-66]]
+const F=[[80,130],[180,153],[248,124],[305,81],[357,32],[393,-29],[424,-90],[452,-145],[485,-216],[516,-295],[480,-300],[375,-272],[262,-238],[154,-192],[72,-122]]
+function wing(back){
+const outer=back?H:F,ax=6,ay=back?6:-42
+const at=(X,Y,d,k)=>{const B=d*k;return[ax+B*(X-ax)+Math.sin(d*3.14)*(back?18:1),ay+B*(Y-ay)+Math.sin(d*3.14)*(back?4:-36)]}
+g.fillStyle=black;g.beginPath();g.moveTo(ax,ay)
+for(let d=0;d<=1;d+=.05)g.lineTo(...at(...outer[0],d,.99))
+for(let i=0;i<outer.length-1;i++)for(let j=0;j<20;j++){let u=j/20,p=outer[i],q=outer[i+1];g.lineTo(...at(p[0]+(q[0]-p[0])*u,p[1]+(q[1]-p[1])*u,1,.995-.023*Math.sin(u*Math.PI)))}
+for(let d=1;d>=0;d-=.05)g.lineTo(...at(...outer.at(-1),d,.99))
+g.fill()
+for(let i=0;i<outer.length-1;i++)for(let j=0;j<100;j++){
+let u=j/100,t=i+u,p=outer[i],q=outer[i+1],X=p[0]+(q[0]-p[0])*u,Y=p[1]+(q[1]-p[1])*u
+let k=1-.023*Math.sin(u*Math.PI)+r()*.017
+for(let m=0;m<150;m++){
+let d=(m+r())/150,[x,y]=at(X,Y,d,k)
+let v=d+.027*Math.sin(3*t)+.016*Math.cos(12*t)+.012*r(),a=back?.43:.72,col=back?red:paper
+if(v<.3)a*=.6
+if(v>.48&&v<.53||v>.72&&v<.77||v>.89&&v<.94)a*=.12
+if(v>.57&&v<.72){col=back?paper:red;a=.9}
+if(d>.976){col=paper;a=.7}
+if(u<.05||u>.95)a*=.15
+if(u<.014)a=.94
+if(!back&&t>9.2)a*=.5
+let dx=x-(back?153:233),dy=y-(back?186:-75),R=Math.hypot(dx,dy*1.13)
+if(R<84){a=R>39&&R<60?-1:R<26||R>68&&R<76?.03:.94;col=R<40?red:paper;if(Math.hypot(dx+12,dy+17)<10){col=paper;a=1}}
+if(r()<a)line(x,y,x+X*.013,y+(Y-ay)*.013,col,r()*2+.45)
+else if(r()<.18)line(x,y,x+X*.018,y+(Y-ay)*.018,black,1.2)
+}}
+g.globalCompositeOperation='source-atop'
+for(let i=0;i<(back?9000:14000);i++){g.fillStyle=black;const b=box[back?'hind':'fore'];g.fillRect(b[0]+r()*b[2],b[1]+r()*b[3],r()*3,r()*3)}
+g.globalCompositeOperation='source-over'
+}
+layer('fore',()=>wing(false));layer('hind',()=>wing(true))
+layer('body',()=>{g.fillStyle=black;g.beginPath();g.ellipse(0,52,43,166,0,0,7);g.fill();for(const dir of[-1,1]){g.save();g.scale(dir,1)
+for(let n=0;n<200;n++){let t=n/200,x=12+188*t,y=-97-293*t+131*t*t
+line(x,y,x+2,y-2,red,3);line(x,y,x-(1-t)*16,y-28*Math.sin(t*3.14),paper,1)}
+for(let i=0;i<18000;i++){let y=r()*344-113,x=r()*(y<43?47:30)*Math.sqrt(Math.max(0,1-((y-40)/190)**2))
+line(x,y,x+r()*13,y+r()*20,r()<.37+Math.sin(y/6)*.17?(y<38?paper:red):black,1.4)}
+g.restore()}})
+</script>

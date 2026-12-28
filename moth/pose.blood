@@ -1,0 +1,81 @@
+/// Where every point of a moth lands on the canvas: the vertex shader of moth.js.
+namespace moth
+
+/// One moth to paint, as the page writes it down. Lengths are canvas pixels, angles are radians.
+@derive(Copy)
+priv struct Pose {
+    x: f32, y: f32, size: f32,
+    rest: f32, beat: f32, phase: f32, pitch: f32, yaw: f32, roll: f32,
+    look: (f32, f32), open: f32, shot: f32,
+    grey: f32, tint: (f32, f32, f32), shadow: f32,
+    reveal: f32, was: f32, now: f32, alpha: f32,
+    /// How far each eye sleeps, wing by wing: hind left, hind right, fore left, fore right.
+    lids: [f32; 4],
+}
+/// Numbers to a moth in the page's list.
+priv const POSE: u64 = 26
+
+/// Less than this moves nothing by as much as a pixel. A flutter dies down but never quite ends.
+priv fn settled(x: f32) -> f32 { if x.abs() < 0.0015 { 0.0 } else { x } }
+
+priv fn read_pose(n: [f32]) -> Pose {
+    Pose {
+        x: n[0], y: n[1], size: n[2], rest: n[3], beat: settled(n[4]), phase: n[5], pitch: n[6], yaw: n[7], roll: settled(n[8]),
+        look: (n[9], n[10]), open: n[11], shot: n[12], grey: n[13], tint: (n[14], n[15], n[16]), shadow: n[17],
+        reveal: n[18], was: n[19], now: n[20], alpha: n[21],
+        lids: [n[22], n[23], n[24], n[25]],
+    }
+}
+
+/// A point of the moth on the canvas, and how much light it gets.
+@derive(Copy)
+priv struct Node { x: f32, y: f32, lit: f32 }
+
+/// The pose with its sines and cosines worked out.
+@derive(Copy)
+priv struct Stance { p: Pose, sx: f32, cx: f32, sy: f32, cy: f32, sz: f32, cz: f32 }
+
+priv fn stand(p: Pose) -> Stance {
+    let (sx, cx) = std.f32.sin_cos(p.pitch)
+    let (sy, cy) = std.f32.sin_cos(p.yaw)
+    let (sz, cz) = std.f32.sin_cos(p.roll)
+    Stance { p, sx, cx, sy, cy, sz, cz }
+}
+
+/// Whether the wings of a moth are flat. One that only trembles bends them by less than a pixel.
+priv fn still(p: Pose) -> bool { p.beat.abs() < 0.085 && p.rest.abs() < 0.9 && p.yaw.abs() < 0.15 && p.pitch.abs() < 0.15 }
+
+/// How much light a wing gets at sine `sin` of its fold angle.
+@inline(always)
+priv fn wing_lit(sin: f32) -> f32 { 1.0 - 0.7 * std.f32.min(1.0, sin.abs() * 0.9) }
+
+/// Whether it trembles so little that both wings of a side can be painted as one.
+priv fn together(p: Pose) -> bool { p.beat.abs() * p.size < 0.006 }
+
+/// The angle of a flat wing. It trembles as its outer part would.
+priv fn tilt(p: Pose, layer: u64) -> f32 {
+    let l = LAYERS[if together(p) { FORE } else { layer }]
+    p.rest + p.beat * std.f32.sin(p.phase - (l.x + l.w) * 0.88 * 0.0021 - l.lag - l.eye.1 * 0.0006)
+}
+
+/// Where the point `x`, `y` of a wing lands. `side` is -1 for the left wing and `x` counts from the middle outwards.
+priv fn land(s: Stance, layer: u64, side: f32, x: f32, y: f32) -> Node {
+    let vx = x
+    let vz: f32 = 0.0
+    let lit: f32 = 1.0
+    if layer != BODY {
+        // Each strip of wing lags the strip nearer the body, so the wing bends as it beats.
+        let d = std.f32.max(0.0, x.abs() - 8.0)
+        let a = if still(s.p) { tilt(s.p, layer) } else { s.p.rest + s.p.beat * std.f32.sin(s.p.phase - d * 0.0021 - LAYERS[layer].lag - y * 0.0006) }
+        let (sin, cos) = std.f32.sin_cos(a)
+        vx = side * (8.0 + d * cos)
+        vz = d * sin
+        lit = wing_lit(sin)
+    }
+    let x1 = vx * s.cy + vz * s.sy
+    let z1 = vz * s.cy - vx * s.sy
+    let y1 = y * s.cx - z1 * s.sx
+    let z2 = y * s.sx + z1 * s.cx
+    let near = 1500.0 / std.f32.max(300.0, 1500.0 - z2) * s.p.size
+    Node { x: s.p.x + (x1 * s.cz - y1 * s.sz) * near, y: s.p.y + (x1 * s.sz + y1 * s.cz) * near, lit }
+}

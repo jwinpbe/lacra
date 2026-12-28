@@ -1,0 +1,335 @@
+/// Paints pieces of cloth from the front to the back. What is already covered is skipped, so
+/// a shadow costs next to nothing where the moth lies over it.
+namespace moth
+
+/// Bytes after the last pixel: vectors read and write four pixels, also where the last row ends.
+priv const SPARE: u64 = 16
+/// Rows painted at a time. This many stay in the processor's nearest memory from the first moth to the last speck.
+priv const BAND: u64 = 32
+
+/// Texels to paint with: where they start in the store, how many make a row, and where their hems start in the drawer.
+@derive(Copy)
+priv struct Cloth { at: u64, stride: u64, rows: u64, hem: u64 }
+
+/// The same four pixels twice: once for red and blue, once for green and alpha.
+@inline(always) @overflow(wrap)
+priv fn twice(v: simd<u32, 4>) -> simd<u16, 16> {
+    let t = [0u8; 32]
+    std.simd.u32x4.store(v, mut t, 0)
+    std.simd.u32x4.store(v, mut t, 16)
+    std.simd.u16x16.load(t, 0)
+}
+/// Four pixels as sixteen numbers of 16 bits: first every red and blue, then every green and alpha.
+@inline(always) @overflow(wrap)
+priv fn spread(v: simd<u32, 4>) -> simd<u16, 16> {
+    (twice(v) >> std.simd.u16x16.from_array([0, 0, 0, 0, 0, 0, 0, 0, 8, 8, 8, 8, 8, 8, 8, 8])) & std.simd.u16x16.splat(255)
+}
+/// The way back. The numbers have been multiplied by 256.
+@inline(always) @overflow(wrap)
+priv fn gather(v: simd<u16, 16>) -> simd<u32, 4> {
+    let t = [0u8; 32]
+    std.simd.u16x16.store((v >> std.simd.u16x16.from_array([8, 8, 8, 8, 8, 8, 8, 8, 0, 0, 0, 0, 0, 0, 0, 0])) & std.simd.u16x16.from_array([255, 255, 255, 255, 255, 255, 255, 255, 65280, 65280, 65280, 65280, 65280, 65280, 65280, 65280]), mut t, 0)
+    std.simd.u32x4.load(t, 0) | std.simd.u32x4.load(t, 16)
+}
+/// The second byte of each number, laid out to multiply a [[spread]].
+@inline(always) @overflow(wrap)
+priv fn part(v: simd<i32, 4>) -> simd<u16, 16> {
+    let t = [0u8; 16]
+    std.simd.i32x4.store(v, mut t, 0)
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(std.simd.u8x16.load(t, 0), std.simd.u8x16.from_array([1, 255, 1, 255, 5, 255, 5, 255, 9, 255, 9, 255, 13, 255, 13, 255])), mut t, 0)
+    twice(std.simd.u32x4.load(t, 0))
+}
+/// The byte offsets in the store of four texels, from their places in 65536ths.
+@inline(always) @overflow(wrap)
+priv fn places(u: simd<i32, 4>, v: simd<i32, 4>, by: simd<i16, 8>, start: simd<i32, 4>) -> [i32; 4] {
+    let t = [0u8; 16]
+    std.simd.i32x4.store(v, mut t, 0)
+    ((std.simd.i16x8.madd(std.simd.i16x8.load(t, 0), by) + (u >> 14) + start) & std.simd.i32x4.splat(((STORE - 1) * 4).to_i32())).to_array()
+}
+/// Two texels side by side, from each of four places. Gives the left ones and the right ones.
+@inline(always) @overflow(wrap)
+priv fn pairs(store: [u8], at: [i32; 4]) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = std.simd.u32x4.load(store, at[0].to_u32().to_u64()).to_array()
+    let b = std.simd.u32x4.load(store, at[1].to_u32().to_u64()).to_array()
+    let c = std.simd.u32x4.load(store, at[2].to_u32().to_u64()).to_array()
+    let d = std.simd.u32x4.load(store, at[3].to_u32().to_u64()).to_array()
+    let x = std.simd.u32x4.from_array([a[0], b[0], a[1], b[1]]).to_array()
+    let y = std.simd.u32x4.from_array([c[0], d[0], c[1], d[1]]).to_array()
+    (spread(std.simd.u32x4.from_array([x[0], x[1], y[0], y[1]])), spread(std.simd.u32x4.from_array([x[2], x[3], y[2], y[3]])))
+}
+
+/// Four texels, each read between its neighbours: `at` is the upper left one, and `fx` and `fy` how far it is to the others.
+@inline(always) @overflow(wrap)
+priv fn texels(store: [u8], at: [i32; 4], stride: u64, fx: simd<u16, 16>, fy: simd<u16, 16>) -> simd<u16, 16> {
+    let half = std.simd.u16x16.splat(128)
+    let br = (fx * fy + half) >> 8
+    let tr = fx - br
+    let (a, b) = pairs(store[0..STORE_BYTES], at)
+    let (c, d) = pairs(store[stride * 4..stride * 4 + STORE_BYTES], at)
+    (a * (std.simd.u16x16.splat(256) - fy - tr) + b * tr + c * (fy - br) + d * br + half) >> 8
+}
+
+/// Everything about a stretch of a row that stays the same along it. `u` and `v` count 65536ths of a texel.
+@derive(Copy)
+priv struct Weave { u: i32, v: i32, du: i32, dv: i32, lit: f32, dlit: f32, alpha: f32 }
+
+priv const STEPS: [i32; 4] = [0, 1, 2, 3]
+priv const LANES: [[u32; 4]; 3] = [[0xffff_ffff, 0, 0, 0], [0xffff_ffff, 0xffff_ffff, 0, 0], [0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0]]
+
+/// Light dims the colours, and the moth's own transparency everything.
+@inline(always)
+priv fn dim_of(l: f32, d: f32, alpha: f32) -> (simd<u16, 16>, simd<u16, 16>) {
+    let a = (alpha * 32768.0).to_i32().to_u16()
+    let lv = (l * 32768.0).to_i32().to_u16()
+    let dv = (d * 131072.0).to_i32().to_u16()
+    (
+        std.simd.u16x16.from_array([lv, lv, lv, lv, lv, lv, lv, lv, lv, a, lv, a, lv, a, lv, a]),
+        std.simd.u16x16.from_array([dv, dv, dv, dv, dv, dv, dv, dv, dv, 0, dv, 0, dv, 0, dv, 0]),
+    )
+}
+
+/// Lays `c` under the four pixels in `under`, of which `gone` is the alpha.
+@inline(always) @overflow(wrap)
+priv fn beneath(under: simd<u32, 4>, gone: simd<u32, 4>, c: simd<u16, 16>) -> simd<u32, 4> {
+    let room = std.simd.u32x4.splat(255) - gone
+    let scaled = (c >> 8) * twice(room | (room << 16))
+    under + gather(scaled + (scaled >> 8) + std.simd.u16x16.splat(128))
+}
+
+/// Dims `c` and lays it under `under`, keeping any spare lanes past `left`.
+@inline(always) @overflow(wrap)
+priv fn blend_under(left: u64, under: simd<u32, 4>, gone: simd<u32, 4>, c: simd<u16, 16>, dim: simd<u16, 16>) -> simd<u32, 4> {
+    let lit = c * (dim >> 7) + std.simd.u16x16.splat(128)
+    if left >= 4 && (under == std.simd.u32x4.splat(0)).all() { return gather(lit) }
+    // Only what still shows through takes any of it.
+    let out = beneath(under, gone, lit)
+    if left < 4 { (out & std.simd.u32x4.from_array(LANES[left - 1])) | (under & ~std.simd.u32x4.from_array(LANES[left - 1])) } else { out }
+}
+
+/// Shadow contribution for `a` under `gone`, masked to `left` lanes.
+@inline(always) @overflow(wrap)
+priv fn shade_add(left: u64, a: simd<u32, 4>, all: simd<u32, 4>, gone: simd<u32, 4>) -> simd<u32, 4> {
+    let c = shade(a, all, gone)
+    if left < 4 { c & std.simd.u32x4.from_array(LANES[left - 1]) } else { c }
+}
+
+/// Paints the first `n` pixels of `row`, which has [[SPARE]] more bytes.
+@inline(always) @overflow(wrap)
+priv fn thread(mut row: [u8], n: u64, store: [u8], cloth: Cloth, k: Weave) {
+    let by = (cloth.stride * 4).to_i16()
+    let by = std.simd.i16x8.from_array([0, by, 0, by, 0, by, 0, by])
+    let start = std.simd.i32x4.splat((cloth.at * 4).to_i32())
+    let u = std.simd.i32x4.splat(k.u) + std.simd.i32x4.from_array(STEPS) * std.simd.i32x4.splat(k.du)
+    let v = std.simd.i32x4.splat(k.v) + std.simd.i32x4.from_array(STEPS) * std.simd.i32x4.splat(k.dv)
+    let du = std.simd.i32x4.splat(k.du * 4)
+    let dv = std.simd.i32x4.splat(k.dv * 4)
+    let (dim, ddim) = dim_of((k.lit + 1.5 * k.dlit) * k.alpha, k.dlit * k.alpha, k.alpha)
+    let i: u64 = 0
+    while i < n {
+        let under = std.simd.u32x4.load(row, i * 4)
+        let gone = under >> 24
+        if (gone != std.simd.u32x4.splat(255)).any() {
+            let c = texels(store, places(u, v, by, start), cloth.stride, part(u), part(v))
+            std.simd.u32x4.store(blend_under(n - i, under, gone, c, dim), mut row, i * 4)
+        }
+        u = u + du
+        v = v + dv
+        dim = dim + ddim
+        i += 4
+    }
+}
+
+/// The same for a shadow, which has one colour, so the nearest texel will do.
+@inline(always) @overflow(wrap)
+priv fn gloom(mut row: [u8], n: u64, store: [u8], cloth: Cloth, k: Weave) {
+    let mem = store[0..STORE_BYTES]
+    let by = (cloth.stride * 4).to_i16()
+    let by = std.simd.i16x8.from_array([0, by, 0, by, 0, by, 0, by])
+    let start = std.simd.i32x4.splat((cloth.at * 4).to_i32())
+    let u = std.simd.i32x4.splat(k.u + 0x8000) + std.simd.i32x4.from_array(STEPS) * std.simd.i32x4.splat(k.du)
+    let v = std.simd.i32x4.splat(k.v + 0x8000) + std.simd.i32x4.from_array(STEPS) * std.simd.i32x4.splat(k.dv)
+    let du = std.simd.i32x4.splat(k.du * 4)
+    let dv = std.simd.i32x4.splat(k.dv * 4)
+    let all = std.simd.u32x4.splat((k.alpha * 256.0).to_i32().to_u32())
+    let i: u64 = 0
+    while i < n {
+        let under = std.simd.u32x4.load(row, i * 4)
+        let gone = under >> 24
+        if (gone != std.simd.u32x4.splat(255)).any() {
+            let at = places(u, v, by, start)
+            let a = std.simd.u32x4.from_array([
+                std.bytes.load_u32_le(mem, at[0].to_u32().to_u64()), std.bytes.load_u32_le(mem, at[1].to_u32().to_u64()),
+                std.bytes.load_u32_le(mem, at[2].to_u32().to_u64()), std.bytes.load_u32_le(mem, at[3].to_u32().to_u64()),
+            ]) >> 24
+            std.simd.u32x4.store(under + shade_add(n - i, a, all, gone), mut row, i * 4)
+        }
+        u = u + du
+        v = v + dv
+        i += 4
+    }
+}
+
+/// A round speck, `wide` pixels across.
+priv fn dot(mut px: [u8], w: u64, rows: (u64, u64), x: f32, y: f32, wide: f32, c: (f32, f32, f32), alpha: f32) {
+    let reach = wide * 0.5 + 0.5
+    if !((x + y + wide + alpha).is_finite()) { return }
+    let x0 = std.f32.clamp((x - reach).floor(), 0.0, w.to_f32()).to_u64()
+    let x1 = std.f32.clamp((x + reach).ceil(), 0.0, w.to_f32()).to_u64()
+    let y0 = std.f32.clamp((y - reach).floor(), rows.0.to_f32(), rows.1.to_f32()).to_u64()
+    let y1 = std.f32.clamp((y + reach).ceil(), rows.0.to_f32(), rows.1.to_f32()).to_u64()
+    for j in y0..y1 {
+        for i in x0..x1 {
+            let a = alpha * std.f32.clamp(wide * 0.5 - far(i.to_f32() + 0.5 - x, j.to_f32() + 0.5 - y) + 0.5, 0.0, 1.0)
+            let at = (j * w + i) * 4
+            let room = 255.0 - px[at + 3].to_f32()
+            let part = std.f32.clamp(a, 0.0, 1.0) * room
+            px[at] = (px[at].to_f32() + c.0 * part + 0.5).to_u8()
+            px[at + 1] = (px[at + 1].to_f32() + c.1 * part + 0.5).to_u8()
+            px[at + 2] = (px[at + 2].to_f32() + c.2 * part + 0.5).to_u8()
+            px[at + 3] = (px[at + 3].to_f32() + part + 0.5).to_u8()
+        }
+    }
+}
+
+/// What a corner of a piece carries: where it lies on the canvas and in the cloth, and its light.
+@derive(Copy)
+priv struct Corner { x: f32, y: f32, u: f32, v: f32, lit: f32 }
+
+/// The side of a piece. It is worked out from its upper end whichever way round it comes, so
+/// two pieces that share it agree on it to the last bit, and leave no gap.
+@derive(Copy)
+priv struct Side { from: simd<f32, 4>, slope: simd<f32, 4>, y: f32, end: f32 }
+
+priv fn side(a: Corner, b: Corner) -> Side {
+    let (p, q) = if a.y < b.y || a.y == b.y && a.x < b.x { (a, b) } else { (b, a) }
+    let from = std.simd.f32x4.from_array([p.x, p.u, p.v, p.lit])
+    let to = std.simd.f32x4.from_array([q.x, q.u, q.v, q.lit])
+    Side { from, slope: if q.y > p.y { (to - from) * std.simd.f32x4.splat(1.0 / (q.y - p.y)) } else { std.simd.f32x4.splat(0.0) }, y: p.y, end: q.y }
+}
+@inline(always)
+priv fn Side.at(s: Side, y: f32) -> simd<f32, 4> { s.from + s.slope * std.simd.f32x4.splat(y - s.y) }
+
+/// Rows `first` to `last` of a piece, which lie between the same two of its sides.
+@derive(Copy)
+priv struct Slab { left: Side, right: Side, first: u64, last: u64, cloth: Cloth, alpha: f32, flat: bool }
+
+/// Cuts a piece with corners in this order around it into slabs.
+priv fn slabs(mut out: Vec<Slab>, corners: [Corner; 4], cloth: Cloth, alpha: f32, flat: bool, h: f32) {
+    let ys = [corners[0].y, corners[1].y, corners[2].y, corners[3].y]
+    for i in 1..4 {
+        let j = i
+        while j > 0 && ys[j] < ys[j - 1] {
+            let y = ys[j]
+            ys[j] = ys[j - 1]
+            ys[j - 1] = y
+            j -= 1
+        }
+    }
+    for i in 0..3 {
+        let first = std.f32.max((ys[i] - 0.5).ceil(), 0.0)
+        let last = std.f32.min((ys[i + 1] - 0.5).ceil(), h)
+        if !(first < last) { continue }
+        let mid = (ys[i] + ys[i + 1]) * 0.5
+        let s = Slab { left: side(corners[0], corners[1]), right: side(corners[0], corners[1]), first: first.to_u64(), last: last.to_u64(), cloth, alpha, flat }
+        let (low, high): (f32, f32) = (1e9, -1e9)
+        for c in 0..4 {
+            let e = side(corners[c], corners[(c + 1) % 4])
+            if !(e.y <= mid && mid < e.end) { continue }
+            let x = e.at(mid).lane(0)
+            if x < low {
+                low = x
+                s.left = e
+            }
+            if x >= high {
+                high = x
+                s.right = e
+            }
+        }
+        if low <= high { out.push(s) }
+    }
+}
+
+/// Paints the rows of a slab that lie in the band from `top` to `end`.
+@inline(never)
+priv fn weave(mut px: [u8], w: u64, top: u64, end: u64, s: Slab, store: [u8], broad: [(f64, f64)]) {
+    let deep = (s.cloth.rows - 1).to_f32()
+    let wide = w.to_f32()
+    for y in std.num.max(top, s.first)..std.num.min(end, s.last) {
+        let mid = y.to_f32() + 0.5
+        let (a, b) = (s.left.at(mid), s.right.at(mid))
+        let (a, b) = if b.lane(0) < a.lane(0) { (b, a) } else { (a, b) }
+        let from = a.lane(0)
+        let to = b.lane(0)
+        let x0 = std.f32.max((from - 0.5).ceil(), 0.0)
+        let x1 = std.f32.min((to - 0.5).ceil(), wide)
+        if !(x0 < x1) { continue }
+        let d = (b - a) * std.simd.f32x4.splat(1.0 / (to - from))
+        let at = (a + d * std.simd.f32x4.splat(x0 + 0.5 - from)).to_array()
+        let d = d.to_array()
+        let (u, v, lit) = (at[1], at[2], at[3])
+        if d[1].abs() > 0.0001 {
+            // The print of the rows it crosses starts and ends somewhere, and the rest is empty.
+            let va = least(most(v.to_f64(), 0.0), deep.to_f64())
+            let vb = least(most((v + (x1 - x0) * d[2]).to_f64(), 0.0), deep.to_f64())
+            let r = least(va, vb).to_i32()
+            let r1 = most(va, vb).to_i32()
+            if r1 - r < 12 {
+                let (low, high) = hem_span(broad, s.cloth, r.to_u32().to_u64(), r1.to_u32().to_u64())
+                let over = 1.0 / d[1]
+                let e1 = (low.to_f32() - u) * over
+                let e2 = (high.to_f32() - u) * over
+                let skip = std.f32.max(std.f32.min(e1, e2).floor(), 0.0)
+                x1 = std.f32.min(x1, x0 + std.f32.max(e1, e2).floor() + 1.0)
+                x0 += skip
+                if !(x0 < x1) { continue }
+                u += skip * d[1]
+                v += skip * d[2]
+                lit += skip * d[3]
+            }
+        }
+        let n = (x1 - x0).to_i32().to_u32().to_u64()
+        let from = (y * w + x0.to_i32().to_u32().to_u64()) * 4
+        let k = Weave { u: (u * 65536.0).to_i32(), v: (v * 65536.0).to_i32(), du: (d[1] * 65536.0).to_i32(), dv: (d[2] * 65536.0).to_i32(), lit, dlit: d[3], alpha: s.alpha }
+        if s.flat { gloom(mut px[from..from + n * 4 + SPARE], n, store, s.cloth, k) } else { thread(mut px[from..from + n * 4 + SPARE], n, store, s.cloth, k) }
+    }
+}
+
+/// The canvas wants its colours as they were before they were multiplied by alpha.
+@inline(never) @overflow(wrap)
+priv fn finish(mut px: [u8]) {
+    let at: u64 = 0
+    let solid = std.simd.u32x4.splat(0xff00_0000)
+    while at + SPARE < px.len() {
+        if at + 64 <= px.len() {
+            let a = std.simd.u32x4.load(px, at)
+            let b = std.simd.u32x4.load(px, at + 16)
+            let c = std.simd.u32x4.load(px, at + 32)
+            let d = std.simd.u32x4.load(px, at + 48)
+            if ((a & b & c & d & solid) == solid).all() || ((a | b | c | d) == std.simd.u32x4.splat(0)).all() {
+                at += 64
+                continue
+            }
+        }
+        for _ in 0..4 {
+            if at + SPARE < px.len() {
+                let v = std.simd.u32x4.load(px, at)
+                let a = v >> 24
+                let low = std.simd.u32x4.splat(255)
+                let scale = std.simd.f32x4.splat(255.0) / std.simd.f32x4.max(a.to_f32(), std.simd.f32x4.splat(1.0))
+                std.simd.u32x4.store((a << 24) | plain(v & low, scale) | (plain((v >> 8) & low, scale) << 8) | (plain((v >> 16) & low, scale) << 16), mut px, at)
+                at += 16
+            }
+        }
+    }
+}
+/// Rounds four non-negative floats into their lowest bits by adding 2^23, which is much faster than converting.
+@inline(always)
+priv fn round_u32(v: simd<f32, 4>) -> simd<u32, 4> {
+    let t = [0u8; 16]
+    std.simd.f32x4.store(v + std.simd.f32x4.splat(8388608.0), mut t, 0)
+    std.simd.u32x4.load(t, 0)
+}
+@inline(always)
+priv fn plain(c: simd<u32, 4>, scale: simd<f32, 4>) -> simd<u32, 4> {
+    round_u32(std.simd.f32x4.min(c.to_f32() * scale, std.simd.f32x4.splat(255.0))) & std.simd.u32x4.splat(255)
+}

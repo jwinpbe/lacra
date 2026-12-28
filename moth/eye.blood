@@ -1,0 +1,353 @@
+/// The eyes on the wings. The iris slides inside its black ring, vessels creep in over the white, and the lids close.
+/// Each eye is painted flat first, in the wing's own texels, and then laid on the wing as a patch that bends with it.
+namespace moth
+
+/// The [[Hull]] of an eye, around its middle.
+priv const ROUND: Hull = Hull { at: [60.5, 58.8, 55.2, 53.5, 55.2, 58.8, 60.5, 58.8, 55.2, 53.5, 55.2, 58.8] }
+/// Half the size of a patch, in moth units.
+priv const WIDE: f32 = 61.0
+priv const HIGH: f32 = 54.0
+/// The eyes are a little wider than they are high.
+priv const OVAL: f32 = 1.13
+priv const WHITE: (f32, f32, f32) = (0.95, 0.93, 0.87)
+priv const VESSEL: (f32, f32, f32) = (0.75, 0.05, 0.08)
+priv const LID: (f32, f32, f32) = (0.69, 0.07, 0.1)
+priv const LINE: (f32, f32, f32) = (0.055, 0.055, 0.055)
+
+/// A piece of a vessel in the eye's circle, whose radius is 1, and how far along it is.
+@derive(Copy)
+priv struct Vessel { x: f32, y: f32, nx: f32, ny: f32, width: f32, age: f32 }
+
+/// Everything in an eye that keeps still.
+/// `tucked` is for the hind wing of a [[PAIR]]: the fore wing is already over the eye.
+priv struct Ball {
+    tucked: bool, layer: u64, tall: u64, wide: u64, ink: Ink, shot: u64, hem: u64,
+    /// Where the patch starts in the sheet's texels, and its size.
+    left: u64, top: u64, w: u64, h: u64,
+    /// The white with its specks and vessels, first whole and then cut round, and how much of a look reaches each texel.
+    /// The skin of the lids is cut round as well. Rows of [[Ball.row]] texels.
+    white: Vec<u8>, skin: Vec<u8>, still: Vec<u8>, pull: Vec<f32>, cover: Vec<f32>,
+}
+priv fn Ball.fits(b: Ball, tucked: bool, layer: u64, tall: u64, wide: u64, shot: u64, ink: Ink) -> bool { b.tucked == tucked && b.layer == layer && b.tall == tall && b.wide == wide && b.shot == shot && b.ink == ink }
+/// Texels in a row, in whole vectors.
+priv fn Ball.row(b: Ball) -> u64 { (b.w + 3) & ~3 }
+
+@inline(always)
+priv fn far(x: f32, y: f32) -> f32 { (x * x + y * y).sqrt() }
+
+/// A colour as an ink prints it, out of 255.
+priv fn inked(k: Ink, c: (f32, f32, f32)) -> simd<f32, 4> {
+    if !k.tinted { return std.simd.f32x4.from_array([c.0 * 255.0, c.1 * 255.0, c.2 * 255.0, 255.0]) }
+    let g = (c.0 * 0.45 + c.1 * 0.42 + c.2 * 0.13) * 255.0
+    std.simd.f32x4.from_array([k.r * g, k.g * g, k.b * g, 255.0])
+}
+
+/// Reads the sheet between its texels.
+@inline(always)
+priv fn sample(px: [u8], s: Sheet, u: f32, v: f32) -> simd<f32, 4> {
+    let cu = std.f32.clamp(u, 0.0, (s.stride - 2).to_f32())
+    let cv = std.f32.clamp(v, 0.0, (s.rows - 2).to_f32())
+    let x = cu.to_u64()
+    let y = cv.to_u64()
+    let fx = four(cu - x.to_f32())
+    let fy = four(cv - y.to_f32())
+    let at = (s.at + y * s.stride + x) * 4
+    let top = texel(px, at)
+    let low = texel(px, at + s.stride * 4)
+    let top = top + (texel(px, at + 4) - top) * fx
+    let low = low + (texel(px, at + s.stride * 4 + 4) - low) * fx
+    top + (low - top) * fy
+}
+
+priv fn ball(px: [u8], s: Sheet, fore: Option<view Sheet>, vessels: Vec<Vessel>, shot: u64) -> Ball {
+    let l = LAYERS[s.layer]
+    let cx = l.eye.0 - l.x
+    let cy = l.eye.1 - l.y
+    let left = ((cx - WIDE) * s.su).to_u64()
+    let top = ((cy - HIGH) * s.sv).to_u64()
+    let w = (2.0 * WIDE * s.su).ceil().to_u64() + 1
+    let h = (2.0 * HIGH * s.sv).ceil().to_u64() + 1
+    let ring = sample(px, s, cx * s.su + ZERO, (cy - 45.0) * s.sv + ZERO)
+    let white = inked(s.ink, WHITE)
+    let red = inked(s.ink, VESSEL)
+    let lid = inked(s.ink, LID)
+    let line = inked(s.ink, LINE)
+    // How much of each texel is vessel.
+    let blood: Vec<f32> = Vec.filled(w * h, 0.0)
+    let grown = shot.to_f32() / 64.0
+    let pixel = (1.0 / s.su + 1.0 / s.sv) * 0.5
+    for p in vessels {
+        let on = std.f32.smoothstep(grown + 0.02, grown - 0.1, p.age)
+        let half = p.width * 15.0 / 512.0 * 59.0
+        let (ax, ay, bx, by) = (p.x * 59.0, p.y * 59.0, p.nx * 59.0, p.ny * 59.0)
+        let reach = half + pixel
+        let i0 = std.f32.max(((std.f32.min(ax, bx) - reach + cx) * s.su).floor() - left.to_f32(), 0.0).to_u64()
+        let i1 = std.num.min(std.f32.max(((std.f32.max(ax, bx) + reach + cx) * s.su).ceil() - left.to_f32(), 0.0).to_u64() + 1, w)
+        let j0 = std.f32.max((((std.f32.min(ay, by) - reach) / OVAL + cy) * s.sv).floor() - top.to_f32(), 0.0).to_u64()
+        let j1 = std.num.min(std.f32.max((((std.f32.max(ay, by) + reach) / OVAL + cy) * s.sv).ceil() - top.to_f32(), 0.0).to_u64() + 1, h)
+        let (dx, dy) = (bx - ax, by - ay)
+        let along = std.f32.max(dx * dx + dy * dy, 0.0001)
+        for j in j0..j1 {
+            let ey = (((top + j).to_f32() + 0.5) / s.sv - cy) * OVAL - ay
+            for i in i0..i1 {
+                let ex = ((left + i).to_f32() + 0.5) / s.su - cx - ax
+                let t = std.f32.clamp((ex * dx + ey * dy) / along, 0.0, 1.0)
+                let c = std.f32.min(std.f32.clamp((half - far(ex - dx * t, ey - dy * t)) / pixel + 0.5, 0.0, 1.0), 2.0 * half / pixel)
+                blood[j * w + i] = blood[j * w + i] * (1.0 - c) + on * c
+            }
+        }
+    }
+    let row = (w + 3) & ~3
+    let b = Ball { tucked: fore.is_some(), layer: s.layer, tall: s.tall, wide: s.wide, ink: s.ink, shot, hem: 0, left, top, w, h, white: Vec.zeroed_u8(row * h * 4), skin: Vec.zeroed_u8(row * h * 4), still: Vec.zeroed_u8(row * h * 4),
+        pull: Vec.filled(row * h, 0.0), cover: Vec.filled(row * h, 0.0) }
+    for j in 0..h {
+        for i in 0..w {
+            let ex = ((left + i).to_f32() + 0.5) / s.su - cx
+            let ey = ((top + j).to_f32() + 0.5) / s.sv - cy
+            let r = far(ex, ey * OVAL)
+            // Specked like the wings.
+            let h = std.f32.sin((ex / 1.7).floor() * 12.99 + (ey / 1.7).floor() * 78.23) * 43758.5
+            let h = h - h.floor()
+            let some: f32 = if h >= 0.93 - 0.3 * std.f32.smoothstep(50.0, 58.0, r) { 0.9 } else { 0.0 }
+            let rim = std.f32.smoothstep(58.5, 57.5, r)
+            let under = if r > 50.0 { sample(px, s, (ex + cx) * s.su + ZERO, (ey + cy) * s.sv + ZERO) } else { ring }
+            let c = under + (white - under) * four(rim * (1.0 - some))
+            let c = c + (red - c) * four(rim * blood[j * w + i])
+            let at = j * row + i
+            let cover = std.f32.clamp((60.0 - r) * s.su + 0.5, 0.0, 1.0)
+            if fore is .Some(f) {
+                let o = LAYERS[FORE]
+                cover = cover * (1.0 - sample(px, f, (ex + cx + l.x - o.x) * f.su + ZERO, (ey + cy + l.y - o.y) * f.sv + ZERO).lane(3) / 255.0)
+            }
+            put(c, mut b.white, at * 4)
+            put(c * four(cover), mut b.still, at * 4)
+            put((if h >= 0.9 - 0.5 * std.f32.smoothstep(44.0, 58.0, r) { line } else { lid }) * four(cover), mut b.skin, at * 4)
+            b.pull[at] = std.f32.smoothstep(60.0, 38.0, r)
+            b.cover[at] = cover
+        }
+    }
+    b
+}
+
+/// Paints the eye as it looks now from texel `slot` of the store on, with [[PAD]] clear texels around it.
+@inline(never) @overflow(wrap)
+priv fn look(mut store: [u8], slot: u64, b: Ball, s: Sheet, look: (f32, f32), open: f32) {
+    let l = LAYERS[s.layer]
+    let (cx, cy) = (l.eye.0 - l.x, l.eye.1 - l.y)
+    let stride = b.row() + 2 * PAD
+    let shut = open < 1.0
+    let squash = if shut { 1.0 / std.f32.max(0.04, open) } else { 1.0f32 }
+    // Beyond this far from the middle an open eye always looks the same.
+    let reach = if shut { 61.0f32 } else { 39.5 + far(look.0, look.1) }
+    std.slice.fill(mut store[slot * 4..(slot + stride * PAD) * 4], 0u8)
+    std.slice.fill(mut store[(slot + stride * (b.h + PAD)) * 4..(slot + stride * (b.h + 2 * PAD)) * 4], 0u8)
+    for j in 0..b.h {
+        let to = (slot + (j + PAD) * stride) * 4
+        let from = j * b.row()
+        std.slice.fill(mut store[to..to + PAD * 4], 0u8)
+        let _ = std.slice.copy_bytes(mut store[to + PAD * 4..to + PAD * 4 + b.row() * 4], b.still.view_of()[from * 4..(from + b.row()) * 4])
+        std.slice.fill(mut store[to + (PAD + b.row()) * 4..to + stride * 4], 0u8)
+        let ey = ((b.top + j).to_f32() + 0.5) / s.sv - cy
+        let half = (std.f32.max(reach * reach - ey * ey * OVAL * OVAL, 0.0)).sqrt()
+        let middle = cx * s.su - b.left.to_f32() - 0.5
+        let i0 = std.f32.max(middle - half * s.su, 0.0).to_i32().to_u32().to_u64() & ~3
+        let i1 = std.f32.max(middle + half * s.su + 1.0, 0.0).to_i32().to_u32().to_u64()
+        let i = i0
+        while i < i1 && i < b.w {
+            iris(mut store, to + (PAD + i) * 4, b, from + i, s, ((b.left + i).to_f32() + 0.5) / s.su - cx, ey, look, open, squash, shut)
+            i += 4
+        }
+    }
+}
+
+/// Lays the lids over an eye that [[look]] painted, as moth.js's shader does. They turn over the ball and meet below its middle.
+@inline(never) @overflow(wrap)
+priv fn sleep(mut store: [u8], slot: u64, b: Ball, s: Sheet, lid: f32) {
+    let l = LAYERS[s.layer]
+    let line = inked(s.ink, LINE)
+    let long = 15.0 * std.f32.smoothstep(0.6, 1.0, lid) + 0.01
+    let skin = b.skin.view_of()
+    for i in 0..b.w {
+        let ex = ((b.left + i).to_f32() + 0.5) / s.su - l.eye.0 + l.x
+        let m = std.f32.max(3364.0 - ex * ex, 0.0).sqrt()
+        let top = m * (1.5 * lid - 1.05)
+        let low = m * (1.05 - 0.64 * lid)
+        for j in 0..b.h {
+            let y = (((b.top + j).to_f32() + 0.5) / s.sv - l.eye.1 + l.y) * OVAL
+            let upper = y - top
+            let gap = std.f32.min(upper, low - y)
+            let r2 = ex * ex + y * y
+            let lashed = upper >= 0.0 && upper <= long
+            if r2 >= 3422.25 || gap >= 0.5 && !lashed { continue }
+            let from = (j * b.row() + i) * 4
+            let to = (slot + (j + PAD) * (b.row() + 2 * PAD) + PAD + i) * 4
+            if gap <= -6.0 && !lashed && r2 <= 3306.25 {
+                std.bytes.store_u32_le_slice(mut store, to, std.bytes.load_u32_le(skin, from))
+                continue
+            }
+            let lash: f32 = 0.0
+            if lashed {
+                let at = (ex - upper * ex * 0.012) / 13.0
+                lash = std.f32.smoothstep(0.5, -0.5, (at - at.floor() - 0.5).abs() * 13.0 - 2.6 * (1.0 - upper / long))
+            }
+            let over = std.f32.max(lash, std.f32.smoothstep(0.5, -0.5, gap)) * std.f32.smoothstep(58.5, 57.5, r2.sqrt())
+            let ink = std.f32.max(lash, std.f32.smoothstep(-6.0, -5.0, gap))
+            let under = texel(store, to)
+            let cloth = texel(skin, from)
+            put(under + (cloth + (line * four(b.cover[j * b.row() + i]) - cloth) * four(ink) - under) * four(over), mut store, to)
+        }
+    }
+}
+
+/// Four texels of an eye.
+@inline(always) @overflow(wrap)
+priv fn iris(mut store: [u8], to: u64, b: Ball, at: u64, s: Sheet, ex: f32, ey: f32, look: (f32, f32), open: f32, squash: f32, shut: bool) {
+    let l = LAYERS[s.layer]
+    let pull = std.simd.f32x4.load_slice(b.pull.view_of(), at)
+    let x = four(ex) + std.simd.f32x4.from_array([0.0, 1.0, 2.0, 3.0]) * four(1.0 / s.su) - four(look.0) * pull
+    let y = (four(ey) - four(look.1) * pull) * four(squash)
+    let r2 = x * x + y * y * four(OVAL * OVAL)
+    if !shut && !(r2 < four(1521.0)).any() { return }
+    if shut {
+        let lid = r2 > four(3249.0)
+        x = std.simd.f32x4.select(lid, four(0.0), x)
+        y = std.simd.f32x4.select(lid, four(-45.0), y)
+    }
+    let t = std.simd.f32x4.min(std.simd.f32x4.max((r2.sqrt() - four(37.5)) * four(1.0 / 1.5), four(0.0)), four(1.0))
+    let show = t * t * (four(3.0) - t * four(2.0)) * four(open * 256.0)
+    // The iris is read from the print, wherever it looks from.
+    let u = spot((x + four(l.eye.0 - l.x)) * four(s.su) + four(ZERO), (s.stride - 3).to_f32())
+    let v = spot((y + four(l.eye.1 - l.y)) * four(s.sv) + four(ZERO), (s.rows - 3).to_f32())
+    let by = (s.stride * 4).to_i16()
+    let c = texels(store, places(u, v, std.simd.i16x8.from_array([0, by, 0, by, 0, by, 0, by]), std.simd.i32x4.splat((s.at * 4).to_i32())), s.stride, part(u), part(v))
+    let half = std.simd.u16x16.splat(128)
+    let k = twice(whole_part(show))
+    let white = spread(std.simd.u32x4.load(b.white, at * 4))
+    let c = c * (std.simd.u16x16.splat(256) - k) + white * k + half
+    let cover = twice(whole_part(std.simd.f32x4.load_slice(b.cover.view_of(), at) * four(256.0)))
+    std.simd.u32x4.store(gather((c >> 8) * cover + half), mut store, to)
+}
+@inline(always)
+priv fn four(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+
+/// A place in a sheet in 65536ths of a texel, exact to a 256th. Adding 2^15 leaves those in the number's lowest bits.
+@inline(always) @overflow(wrap)
+priv fn spot(v: simd<f32, 4>, most: f32) -> simd<i32, 4> {
+    let t = [0u8; 16]
+    std.simd.f32x4.store(std.simd.f32x4.min(std.simd.f32x4.max(v, four(0.0)), four(most)) + four(32768.0), mut t, 0)
+    (std.simd.i32x4.load(t, 0) & std.simd.i32x4.splat(0x7f_ffff)) << 8
+}
+/// Numbers from 0 to 256, rounded, twice in each lane.
+@inline(always) @overflow(wrap)
+priv fn whole_part(v: simd<f32, 4>) -> simd<u32, 4> {
+    let n = round_u32(v) & std.simd.u32x4.splat(511)
+    n | (n << 16)
+}
+
+/// An eye painted before: where, from which ball, where it looked and how far it was open and asleep.
+@derive(Copy, Eq)
+priv struct Gaze { slot: u64, ball: u64, x: f32, y: f32, open: f32, lid: f32 }
+
+priv const EYE_COLUMNS: u64 = 4
+priv const EYE_ROWS: u64 = 2
+
+/// Where the corners of the patch land.
+priv fn eyelay(s: Stance, which: u64, side: f32, mut m: Mesh) {
+    let (cx, cy) = LAYERS[which].eye
+    m.columns = EYE_COLUMNS
+    m.rows = EYE_ROWS
+    m.nodes.clear()
+    for j in 0..EYE_ROWS + 1 {
+        m.ys[j] = cy - HIGH + 2.0 * HIGH * j.to_f32() / EYE_ROWS.to_f32()
+        for i in 0..EYE_COLUMNS + 1 { m.nodes.push(land(s, which, side, cx - WIDE + 2.0 * WIDE * i.to_f32() / EYE_COLUMNS.to_f32(), m.ys[j])) }
+    }
+}
+
+/// Lays an eye on wing `w`.
+priv fn eye(mut p: Painter, h: f32, s: Stance, w: u64, mesh: u64, tinted: bool, share: f32, tucked: bool) {
+    let (which, side) = WINGS[w]
+    let l = LAYERS[which]
+    let .Some((bright, alpha)) = tone(s.p, !(l.eye.1 < s.p.reveal), share) else { return }
+    let ink = ink_of(s.p, tinted, bright, 1.0, false)
+    let m = p.meshes.view_of()[mesh]
+    let a = m.nodes[EYE_COLUMNS + 1 + EYE_COLUMNS / 2 - 1]
+    let b = m.nodes[EYE_COLUMNS + 1 + EYE_COLUMNS / 2 + 1]
+    let tall = step(DENSE / s.p.size)
+    let wide = std.num.max(tall, step(DENSE * 4.0 * WIDE / EYE_COLUMNS.to_f32() / std.f32.max(std.f32.hypot(b.x - a.x, b.y - a.y), 0.01)))
+    let at = fetch(mut p.drawer, which, tall, wide, ink)
+    let shot = (std.f32.clamp(s.p.shot, 0.0, 2.0) * 64.0).round().to_u64()
+    let ball_at = p.balls.view_of().find_index { b => b.fits(tucked, which, tall, wide, shot, ink) } ?? p.balls.len()
+    if ball_at == p.balls.len() {
+        let fore = if tucked { fetch(mut p.drawer, FORE, tall, wide, ink) } else { at }
+        let sheets = p.drawer.sheets.view_of()
+        let b = ball(p.drawer.store.view_of(), sheets[at], if tucked { .Some(sheets[fore]) } else { .None }, p.vessels, shot)
+        // Its print is round.
+        let sheet = sheets[at]
+        b.hem = p.drawer.hems.len()
+        for j in 0..b.h + 2 * PAD {
+            let y = ((b.top + j).to_f32() - PAD.to_f32() + 1.0) / sheet.sv - l.eye.1 + l.y
+            let half = (std.f32.max(61.0 * 61.0 - y * y * OVAL * OVAL, 0.0)).sqrt() * sheet.su + 2.0
+            let middle = (l.eye.0 - l.x) * sheet.su - b.left.to_f32() + ZERO
+            p.drawer.hems.push((std.f32.max(middle - half, 0.0), std.f32.min(middle + half, (b.row() + 2 * PAD - 2).to_f32())))
+        }
+        broaden(mut p.drawer, b.hem)
+        p.balls.push(move b)
+    }
+    let eb = p.balls.view_of()[ball_at]
+    let (left, top, wide_row, high, hem) = (eb.left, eb.top, eb.row(), eb.h, eb.hem)
+    let sheet = p.drawer.sheets.view_of()[at]
+    let size = (wide_row + 2 * PAD) * (high + 2 * PAD)
+    if p.eyes + size > STORE {
+        p.eyes = STORE - EYES
+        p.gazes.clear()
+        p.gaze = 0
+    }
+    let slot = p.eyes
+    p.eyes += size
+    // An eye that looks as it did in the last frame is still there.
+    let lid = s.p.lids[if which == HIND { 0u64 } else { 2 } + if side > 0.0 { 1u64 } else { 0 }]
+    // Behind shut lids it doesn't look anywhere.
+    let to = if lid >= 1.0 { (0.0f32, 0.0f32) } else { (s.p.look.0 * side, s.p.look.1) }
+    let gaze = Gaze { slot, ball: ball_at, x: to.0, y: to.1, open: s.p.open, lid }
+    let same = p.gaze < p.gazes.len() && p.gazes[p.gaze] == gaze
+    if !same {
+        p.gazes.truncate(p.gaze)
+        p.gazes.push(gaze)
+    }
+    p.gaze += 1
+    if !same {
+        let store = p.drawer.store.items.slice_mut(0, STORE_BYTES + BEYOND * 4)
+        look(mut store, slot, p.balls.view_of()[ball_at], sheet, to, s.p.open)
+        if lid > 0.0 { sleep(mut store, slot, p.balls.view_of()[ball_at], sheet, lid) }
+    }
+    let cloth = Cloth { at: slot, stride: wide_row + 2 * PAD, rows: high + 2 * PAD, hem }
+    if still(s.p) {
+        let box = (l.eye.0 - WIDE, l.eye.1 - HIGH, l.eye.0 + WIDE, l.eye.1 + HIGH)
+        let .Some(o) = pane(s, which, side, cloth, sheet.su, sheet.sv, box, (left.to_f32(), top.to_f32()), h, ROUND, .None, alpha, .None) else { return }
+        p.panes.push(move o)
+        return
+    }
+    if upright(s) {
+        let .Some((first, last)) = bend_rows(m, 0, EYE_COLUMNS + 1, h) else { return }
+        let step_x = 2.0 * WIDE / EYE_COLUMNS.to_f32()
+        for i in 0..EYE_COLUMNS / 2 {
+            let col = 2 * i
+            p.bends.push(Bend {
+                mesh, column: col, u0: (l.eye.0 - WIDE - l.x + step_x * col.to_f32()) * sheet.su + ZERO - left.to_f32(), du: step_x * sheet.su, sv: sheet.sv, vy: l.y, from_v: top.to_f32(),
+                cloth, first, last, above: -1e9, below: 1e9, alpha, flat: false,
+            })
+        }
+        return
+    }
+    let u = (l.eye.0 - WIDE - l.x) * sheet.su - left.to_f32() + ZERO
+    let v = (l.eye.1 - HIGH - l.y) * sheet.sv - top.to_f32() + ZERO
+    let du = 2.0 * WIDE / EYE_COLUMNS.to_f32() * sheet.su
+    let dv = 2.0 * HIGH / EYE_ROWS.to_f32() * sheet.sv
+    let i = EYE_COLUMNS
+    while i > 0 {
+        i -= 1
+        for j in 0..EYE_ROWS {
+            piece(mut p.slabs, h, m, i, j, (u + du * i.to_f32(), u + du * (i + 1).to_f32(), v + dv * j.to_f32(), v + dv * (j + 1).to_f32()), cloth, alpha, false)
+        }
+    }
+}

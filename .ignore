@@ -1,0 +1,7 @@
+# Built or packed files, each one enormous line. ripgrep and fd skip them; --no-ignore looks anyway.
+/docs/module.js
+/docs/module-relaxed.js
+/docs/painter.js
+/docs/pair.js
+/docs/synth.js
+/docs/wings.js

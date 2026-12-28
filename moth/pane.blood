@@ -1,0 +1,410 @@
+/// The fast way for a moth that isn't beating. Its wings are flat then, so one row of the canvas crosses a whole wing in
+/// one stretch: along it the texels move on almost evenly, and the row of the sheet hardly changes.
+namespace moth
+
+/// A flat layer on the canvas. For the middle of the pixel at `(x, y)`, each of `u`, `v` and `w` is `[0] * x + [1] * y + [2]`, and the
+/// texel there is `(u / w, v / w)`.
+priv struct Pane {
+    u: [f64; 3], v: [f64; 3], w: [f64; 3],
+    /// Rows of the canvas it can touch, the first `u` of the wing, and the rows of the sheet to show.
+    first: u64, last: u64, root: f64, above: f64, below: f64,
+    /// Where the print started and ended in the last row that was painted.
+    x0: f64, x1: f64,
+    cloth: Cloth, lit: f32, alpha: f32, flat: bool,
+    /// A pane that is turned lies between these lines: each is at `.0 * y + .1` on row `y`.
+    turned: bool, lefts: Vec<(f64, f64)>, rights: Vec<(f64, f64)>,
+}
+
+/// Three numbers that belong to a point `d` along the wing and `y` down it: `[0] * d + [1] * y + [2]`.
+priv fn over(a: [f64; 3], ka: f64, b: [f64; 3], kb: f64) -> [f64; 3] { [a[0] * ka + b[0] * kb, a[1] * ka + b[1] * kb, a[2] * ka + b[2] * kb] }
+priv fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] { [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]] }
+
+/// How far something reaches from the middle of the moth in each of twelve directions, thirty degrees apart from "right" on
+/// clockwise. The lines there make a corset around it, whichever way it is turned.
+@derive(Copy)
+priv struct Hull { at: [f32; 12] }
+priv const WAYS: [(f64, f64); 12] = [
+    (1.0, 0.0), (0.8660254, 0.5), (0.5, 0.8660254), (0.0, 1.0), (-0.5, 0.8660254), (-0.8660254, 0.5),
+    (-1.0, 0.0), (-0.8660254, -0.5), (-0.5, -0.8660254), (0.0, -1.0), (0.5, -0.8660254), (0.8660254, -0.5),
+]
+priv fn hull(d: Drawer, s: Sheet) -> Hull {
+    let l = LAYERS[s.layer]
+    let out = [-1e9f32; 12]
+    for y in 0..s.rows {
+        let edge = d.hems.view_of()[s.hem + y]
+        if edge.0 > edge.1 { continue }
+        for x in [edge.0, edge.1] {
+            for i in 0..12 { out[i] = std.f32.max(out[i], (x / s.su + l.x) * WAYS[i].0.to_f32() + (y.to_f32() / s.sv + l.y) * WAYS[i].1.to_f32()) }
+        }
+    }
+    Hull { at: out }
+}
+
+/// Keeps a turned pane to the points `x`, `y` of the moth where `nx * x + ny * y <= most`.
+priv fn bound(mut p: Pane, d: [f64; 3], y: [f64; 3], hinge: f64, sign: f64, nx: f64, ny: f64, most: f64) {
+    let e = over(over(d, nx, y, ny), 1.0, p.w, nx * hinge - most)
+    let turn = if e[0].abs() < 1e-12 { 1e-12f64 } else { e[0] }
+    let line = (-(e[1]) / turn, -(e[2]) / turn)
+    if turn * sign > 0.0 { p.rights.push(line) } else { p.lefts.push(line) }
+}
+
+/// [[land]] turned round: which texel a pixel shows. Only what lies in `box` is wanted, which goes from its left to its right and from its
+/// top to its bottom, and `from` is the first texel of the cloth. Gives nothing when that misses the canvas.
+priv fn pane(s: Stance, which: u64, side: f32, cloth: Cloth, su: f32, sv: f32, box: (f32, f32, f32, f32), from: (f32, f32), h: f32, hull: Hull, turn: Option<view Turned>, alpha: f32, cut: Option<bool>) -> Option<Pane> {
+    let l = LAYERS[which]
+    let wing = which != BODY
+    let (sin, cos) = if wing { std.f64.sin_cos(tilt(s.p, which).to_f64()) } else { (0.0f64, 1.0f64) }
+    let hinge = if wing { 8.0f64 } else { 0.0f64 }
+    let dir = side.to_f64()
+    let size = s.p.size.to_f64()
+    let vx = [dir * cos, 0.0, dir * hinge]
+    let vz = [sin, 0.0, 0.0]
+    let x1 = over(vx, s.cy.to_f64(), vz, s.sy.to_f64())
+    let z1 = over(vz, s.cy.to_f64(), vx, -(s.sy.to_f64()))
+    let y1 = over([0.0, 1.0, 0.0], s.cx.to_f64(), z1, -(s.sx.to_f64()))
+    let z2 = over([0.0, 1.0, 0.0], s.sx.to_f64(), z1, s.cx.to_f64())
+    let deep = over([0.0, 0.0, 1.0], 1.0 / size, z2, -1.0 / (1500.0 * size))
+    let sx = over(deep, s.p.x.to_f64(), over(x1, s.cz.to_f64(), y1, -(s.sz.to_f64())), 1.0)
+    let sy = over(deep, s.p.y.to_f64(), over(x1, s.sz.to_f64(), y1, s.cz.to_f64()), 1.0)
+    // The inverse of those three rows, up to a factor that cancels.
+    let c0 = cross(sy, deep)
+    let c1 = cross(deep, sx)
+    let c2 = cross(sx, sy)
+    let d = [c0[0], c1[0], c2[0]]
+    let y = [c0[1], c1[1], c2[1]]
+    let w = [c0[2], c1[2], c2[2]]
+    let zero = ZERO.to_f64()
+    let u = over(d, su.to_f64(), w, (hinge - l.x.to_f64()) * su.to_f64() + zero - from.0.to_f64())
+    let v = over(y, sv.to_f64(), w, zero - l.y.to_f64() * sv.to_f64() - from.1.to_f64())
+    if turn is .Some(t) {
+        // The middle of the wing's own coordinates, rolled as its sheet was.
+        let across = over(d, dir, w, dir * hinge)
+        u = over(over(across, s.cz.to_f64(), y, -(s.sz.to_f64())), t.sheet.su.to_f64(), w, zero - t.left.to_f64() * t.sheet.su.to_f64())
+        v = over(over(across, s.sz.to_f64(), y, s.cz.to_f64()), t.sheet.sv.to_f64(), w, zero - t.top.to_f64() * t.sheet.sv.to_f64())
+    }
+    let (low, high): (f64, f64) = (1e9, -1e9)
+    for (x, py) in [(box.0, box.1), (box.2, box.1), (box.0, box.3), (box.2, box.3)] {
+        let cx = if wing { std.f64.max(x.to_f64() - hinge, 0.0) } else { x.to_f64() }
+        let cy = py.to_f64()
+        let at = (sy[0] * cx + sy[1] * cy + sy[2]) / (deep[0] * cx + deep[1] * cy + deep[2])
+        low = std.f64.min(low, at)
+        high = std.f64.max(high, at)
+    }
+    low = std.f64.max(low.floor(), 0.0)
+    high = std.f64.min(high.ceil(), h.to_f64())
+    if !(low < high) { return .None }
+    let line = ((s.p.reveal - l.y) * sv + ZERO).to_f64()
+    let p = Pane {
+        u, v, w, first: low.to_u64(), last: high.to_u64(),
+        root: if wing && turn.is_none() { (hinge - l.x.to_f64()) * su.to_f64() + zero - from.0.to_f64() } else { -1e9 },
+        above: if cut is .Some(true) { line } else { -1e9 }, below: if cut is .Some(false) { line } else { 1e9 },
+        x0: -1.0, x1: -1.0, cloth, lit: if wing { wing_lit(sin.to_f32()) } else { 1.0 }, alpha, flat: s.p.shadow > 0.5,
+        turned: s.p.roll != 0.0 && turn.is_none(), lefts: [], rights: [],
+    }
+    if p.turned {
+        let sign = if w[0] * s.p.x.to_f64() + w[1] * s.p.y.to_f64() + w[2] > 0.0 { 1.0 } else { -1.0 }
+        let round = from.0 > 0.0
+        for i in 0..12 {
+            let n = WAYS[i]
+            let most = hull.at[i].to_f64() + (if round { l.eye.0.to_f64() * n.0 + l.eye.1.to_f64() * n.1 } else { 0.75 / std.f64.min(su.to_f64(), sv.to_f64()) })
+            bound(mut p, d, y, hinge, sign, n.0, n.1, most)
+        }
+        if wing { bound(mut p, d, y, hinge, sign, -1.0, 0.0, -hinge) }
+        if cut is .Some(under) {
+            let way = if under { -1.0f64 } else { 1.0f64 }
+            bound(mut p, d, y, hinge, sign, 0.0, way, way * s.p.reveal.to_f64())
+        }
+    }
+    .Some(p)
+}
+
+/// The print's first and last texel in the rows of the sheet around `v`.
+@inline(always)
+priv fn hem_at(broad: [(f64, f64)], c: Cloth, v: f64) -> (f64, f64) {
+    broad[least(most(v, 0.0), (c.rows - 1).to_f64()).to_i32().to_u32().to_u64() + c.hem]
+}
+/// The print's first and last texel across rows `r0..=r1` of `c`.
+@inline(always)
+priv fn hem_span(broad: [(f64, f64)], c: Cloth, r0: u64, r1: u64) -> (f64, f64) {
+    let (low, high): (f64, f64) = (1e9, -1e9)
+    let r = r0
+    // Each entry in `broad` covers the next two rows as well.
+    while r <= r1 {
+        let hem = broad[c.hem + r]
+        low = least(low, hem.0)
+        high = most(high, hem.1)
+        r += 3
+    }
+    (low, high)
+}
+/// The smaller and the larger of two numbers that are never NaN, in one instruction.
+@inline(always)
+priv fn least(a: f64, b: f64) -> f64 { if b < a { b } else { a } }
+@inline(always)
+priv fn most(a: f64, b: f64) -> f64 { if a < b { b } else { a } }
+
+/// A stretch of a row, in 65536ths of a texel. `du` and `dv` are for four pixels, and grow by `eu` and `ev` every four.
+@derive(Copy)
+priv struct Glide { u: simd<i32, 4>, du: simd<i32, 4>, eu: i32, v: i32, dv: i32, ev: i32 }
+
+/// Where the left (or right) edge of `p`'s print lies on a row, starting from the last row's `x`.
+@inline(always)
+priv fn row_end(p: Pane, from: f64, nu: f64, nv: f64, nw: f64, w: f64, left: bool, broad: [(f64, f64)]) -> f64 {
+    let x = from
+    let best: f64 = 0.0
+    for again in 0..6 {
+        let v = (p.v[0] * x + nv) / (p.w[0] * x + nw)
+        let hem = hem_at(broad, p.cloth, v)
+        let (low, high) = (most(hem.0, p.root), hem.1)
+        if low > high { return x }
+        let a = (nu - low * nw) / (low * p.w[0] - p.u[0])
+        let b = (nu - high * nw) / (high * p.w[0] - p.u[0])
+        let next = most(least(if left { least(a, b) } else { most(a, b) }, w + 1.0), -1.0)
+        let moved = (next - x).abs()
+        x = next
+        best = if again == 0 { x } else { if left { least(best, x) } else { most(best, x) } }
+        if moved < 12.0 { break }
+    }
+    best
+}
+
+/// Trims `[x0, x1]` to the sheet's vertical bounds and the reading line.
+@inline(always)
+priv fn clip_row(p: Pane, left: f64, right: f64, nv: f64, nw: f64) -> (f64, f64) {
+    let (x0, x1) = (left, right)
+    let deep = (p.cloth.rows - 2).to_f64()
+    let (va, vb) = ((p.v[0] * x0 + nv) / (p.w[0] * x0 + nw), (p.v[0] * x1 + nv) / (p.w[0] * x1 + nw))
+    let above = most(p.above, 0.0)
+    let below = least(p.below, deep)
+    if least(va, vb) < above || most(va, vb) > below {
+        // The end of the sheet or the reading line crosses the row.
+        for (line, under) in [(above, true), (below, false)] {
+            let sign = if (p.w[0] * x0 + nw) > 0.0 { 1.0f64 } else { -1.0f64 }
+            let dir = if under { sign } else { -sign }
+            // Pixels with `(slope * x + there) * sign` over 0 lie below the line.
+            let k = (p.v[0] - line * p.w[0]) * dir
+            let c = (nv - line * nw) * dir
+            if k.abs() < 1e-12 { if c < 0.0 { x1 = x0 } } else {
+                if k > 0.0 { x0 = most(x0, -c / k) } else { x1 = least(x1, -c / k) }
+            }
+        }
+    }
+    (x0, x1)
+}
+
+/// Paints the rows of a pane that lie in the band from `top` to `end`.
+@inline(never)
+priv fn slide(mut px: [u8], wide: u64, top: u64, end: u64, mut p: Pane, store: [u8], broad: [(f64, f64)]) {
+    if p.turned {
+        askew(mut px, wide, top, end, p, store)
+        return
+    }
+    let w = wide.to_f64()
+    for row in std.num.max(top, p.first)..std.num.min(end, p.last) {
+        let y = row.to_f64() + 0.5
+        let nu = p.u[1] * y + p.u[2]
+        let nv = p.v[1] * y + p.v[2]
+        let nw = p.w[1] * y + p.w[2]
+        // Where the print starts and ends depends on the row of the sheet, and that on where it starts and ends. The last row knew.
+        if p.x1 <= p.x0 {
+            p.x0 = w * 0.5
+            p.x1 = w * 0.5
+        }
+        p.x0 = row_end(p, p.x0, nu, nv, nw, w, true, broad)
+        p.x1 = row_end(p, p.x1, nu, nv, nw, w, false, broad)
+        let (x0, x1) = clip_row(p, p.x0, p.x1, nv, nw)
+        let i0 = std.f64.max((x0 - 0.5).ceil(), 0.0)
+        let i1 = std.f64.min((x1 - 0.5).floor() + 1.0, w)
+        if !(i0 < i1) { continue }
+        let n = i1 - i0
+        // The way there is a curve through its start, its middle and its end.
+        let start = i0 + 0.5
+        let half = n * 0.5
+        let wa = 65536.0 / (p.w[0] * start + nw)
+        let wb = 65536.0 / (p.w[0] * (start + half) + nw)
+        let wc = 65536.0 / (p.w[0] * (start + n) + nw)
+        let ua = (p.u[0] * start + nu) * wa
+        let ub = (p.u[0] * (start + half) + nu) * wb
+        let uc = (p.u[0] * (start + n) + nu) * wc
+        let va = (p.v[0] * start + nv) * wa
+        let vb = (p.v[0] * (start + half) + nv) * wb
+        let vc = (p.v[0] * (start + n) + nv) * wc
+        let over = 1.0 / n
+        let cu = 2.0 * (ua - 2.0 * ub + uc) * over * over
+        let bu = (uc - ua) * over - cu * n
+        let cv = 2.0 * (va - 2.0 * vb + vc) * over * over
+        let bv = (vc - va) * over - cv * n
+        let g = Glide {
+            u: std.simd.i32x4.from_array([ua.to_i32(), (ua + bu + cu).to_i32(), (ua + 2.0 * bu + 4.0 * cu).to_i32(), (ua + 3.0 * bu + 9.0 * cu).to_i32()]),
+            du: std.simd.i32x4.from_array([(4.0 * bu + 16.0 * cu).to_i32(), (4.0 * bu + 24.0 * cu).to_i32(), (4.0 * bu + 32.0 * cu).to_i32(), (4.0 * bu + 40.0 * cu).to_i32()]),
+            eu: (32.0 * cu).round().to_i32(),
+            // Four pixels share a row, the one in their middle.
+            v: (va + 1.5 * bv + 2.25 * cv).to_i32(), dv: (4.0 * bv + 28.0 * cv).to_i32(), ev: (32.0 * cv).round().to_i32(),
+        }
+        let count = n.to_i32().to_u32().to_u64()
+        let from = (row * wide + i0.to_i32().to_u32().to_u64()) * 4
+        if p.flat { dusk(mut px[from..from + count * 4 + SPARE], count, store, p.cloth, g, p.alpha) } else { glide(mut px[from..from + count * 4 + SPARE], count, store, p.cloth, g, p.lit * p.alpha, 0.0, p.alpha) }
+    }
+}
+
+/// The same for a pane that is turned. A row of the canvas crosses many rows of the sheet there, so every pixel gets its own.
+@inline(never)
+priv fn askew(mut px: [u8], wide: u64, top: u64, end: u64, p: Pane, store: [u8]) {
+    for row in std.num.max(top, p.first)..std.num.min(end, p.last) {
+        let y = row.to_f64() + 0.5
+        let (x0, x1): (f64, f64) = (0.0, wide.to_f64())
+        for l in p.lefts { x0 = std.f64.max(x0, l.0 * y + l.1) }
+        for r in p.rights { x1 = std.f64.min(x1, r.0 * y + r.1) }
+        x0 = (x0 - 0.5).ceil()
+        x1 = (x1 - 0.5).floor() + 1.0
+        x0 = std.f64.max(x0, 0.0)
+        if !(x0 < x1) { continue }
+        let nu = p.u[1] * y + p.u[2]
+        let nv = p.v[1] * y + p.v[2]
+        let nw = p.w[1] * y + p.w[2]
+        let first = x0.to_i32().to_u32().to_u64()
+        let count = (x1 - x0).to_i32().to_u32().to_u64()
+        let wa = 65536.0 / (p.w[0] * (x0 + 0.5) + nw)
+        let (ua, va) = ((p.u[0] * (x0 + 0.5) + nu) * wa, (p.v[0] * (x0 + 0.5) + nv) * wa)
+        let i: u64 = 0
+        while i < count {
+            // Straight for sixty-four pixels at a time.
+            let some = std.num.min(count - i, 64)
+            let x = (first + i + some).to_f64() + 0.5
+            let wb = 65536.0 / (p.w[0] * x + nw)
+            let (ub, vb) = ((p.u[0] * x + nu) * wb, (p.v[0] * x + nv) * wb)
+            let each = 1.0 / some.to_f64()
+            let k = Weave { u: ua.to_i32(), v: va.to_i32(), du: ((ub - ua) * each).to_i32(), dv: ((vb - va) * each).to_i32(), lit: p.lit, dlit: 0.0, alpha: p.alpha }
+            let from = (row * wide + first + i) * 4
+            if p.flat { gloom(mut px[from..from + some * 4 + SPARE], some, store, p.cloth, k) } else { thread(mut px[from..from + some * 4 + SPARE], some, store, p.cloth, k) }
+            ua = ub
+            va = vb
+            i += some
+        }
+    }
+}
+
+/// How to take the texels of two neighbouring pixels out of four in a row: the left and the right one of the first pixel, and those
+/// of the second. There is one way for every number of texels between them, and from 4 on for the wing where they run backwards.
+priv const PICK: [u8; 128] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 0, 1, 2, 3, 4, 5, 6, 7,
+    0, 1, 2, 3, 4, 5, 6, 7, 4, 5, 6, 7, 8, 9, 10, 11,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+    8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+    8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+    8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2, 3, 4, 5, 6, 7,
+    4, 5, 6, 7, 8, 9, 10, 11, 0, 1, 2, 3, 4, 5, 6, 7,
+]
+
+/// The mean of each two bytes, rounded up. It is written the way the compiler knows for the one instruction that does this.
+@inline(always) @overflow(wrap)
+priv fn mean(a: simd<u8, 16>, b: simd<u8, 16>) -> simd<u8, 16> { (a | b) - ((a ^ b) >> std.simd.u8x16.splat(1)) }
+
+/// Four texels in a row, a quarter for each of four rows, and out of those the ones that `pick` names.
+@inline(always) @overflow(wrap)
+priv fn halves(store: [u8], at: u64, q0: u64, q1: u64, q2: u64, q3: u64, pick: simd<u8, 16>) -> simd<u16, 16> {
+    let c = mean(mean(std.simd.u8x16.load(store, at + q0), std.simd.u8x16.load(store, at + q1)), mean(std.simd.u8x16.load(store, at + q2), std.simd.u8x16.load(store, at + q3)))
+    let t = [0u8; 16]
+    std.simd.u8x16.store(std.simd.u8x16.swizzle(c, pick), mut t, 0)
+    spread(std.simd.u32x4.load(t, 0))
+}
+
+/// Paints the first `n` pixels of `row`, which has [[SPARE]] more bytes.
+@inline(always) @overflow(wrap)
+priv fn glide(mut row: [u8], n: u64, store: [u8], cloth: Cloth, g: Glide, lit: f32, dlit: f32, alpha: f32) {
+    let stride = cloth.stride
+    let whole = store[0..STORE_BYTES + BEYOND * 4]
+    // Masked, so that the compiler sees that a row further down is still in the store.
+    let down = (stride * 4) & (BEYOND * 4 - 4)
+    let (dim, ddim) = dim_of(lit + 1.5 * dlit, dlit, alpha)
+    let eu = std.simd.i32x4.splat(g.eu)
+    let (u, du, v, dv) = (g.u, g.du, g.v, g.dv)
+    let i: u64 = 0
+    while i < n {
+        let under = std.simd.u32x4.load(row, i * 4)
+        let gone = under >> 24
+        if (gone != std.simd.u32x4.splat(255)).any() {
+            let t = [0u8; 16]
+            std.simd.i32x4.store(u >> 16, mut t, 0)
+            let p = std.bytes.load_u64_le(t, 0)
+            let q = std.bytes.load_u64_le(t, 8)
+            let line = cloth.at + (v >> 16).to_u32().to_u64() * stride
+            let one = ((line + std.num.min(p & 0xffff_ffff, p >> 32)) & (STORE - 1)) * 4
+            let two = ((line + std.num.min(q & 0xffff_ffff, q >> 32)) & (STORE - 1)) * 4
+            let first = std.simd.u8x16.load(PICK, (((p >> 32) - p) & 7) * 16)
+            let second = std.simd.u8x16.load(PICK, (((q >> 32) - q) & 7) * 16)
+            // Between the two rows first, to a quarter of a texel, and then between the texels in them.
+            let near = (v >> 6) & 1023
+            let q0 = if near >= 128 { down } else { 0 }
+            let q1 = if near >= 384 { down } else { 0 }
+            let q2 = if near >= 640 { down } else { 0 }
+            let q3 = if near >= 896 { down } else { 0 }
+            let a = halves(whole, one, q0, q1, q2, q3, first).to_array()
+            let b = halves(whole, two, q0, q1, q2, q3, second).to_array()
+            let left = std.simd.u16x16.from_array([a[0], a[1], a[4], a[5], b[0], b[1], b[4], b[5], a[8], a[9], a[12], a[13], b[8], b[9], b[12], b[13]])
+            let right = std.simd.u16x16.from_array([a[2], a[3], a[6], a[7], b[2], b[3], b[6], b[7], a[10], a[11], a[14], a[15], b[10], b[11], b[14], b[15]])
+            let along = part(u)
+            let c = (left * (std.simd.u16x16.splat(256) - along) + right * along + std.simd.u16x16.splat(255)) >> 8
+            std.simd.u32x4.store(blend_under(n - i, under, gone, c, dim), mut row, i * 4)
+        }
+        u = u + du
+        du = du + eu
+        v += dv
+        dv += g.ev
+        dim = dim + ddim
+        i += 4
+    }
+}
+
+/// The same for a shadow, which has one colour, so the nearest texel will do.
+@inline(always) @overflow(wrap)
+priv fn dusk(mut row: [u8], n: u64, store: [u8], cloth: Cloth, g: Glide, alpha: f32) {
+    let mem = store[0..STORE_BYTES]
+    let all = std.simd.u32x4.splat((alpha * 256.0).to_i32().to_u32())
+    let solid = std.simd.u32x4.splat(255)
+    let eu = std.simd.i32x4.splat(g.eu)
+    let u = g.u + std.simd.i32x4.splat(0x8000)
+    let du = g.du
+    let (v, dv) = (g.v + 0x8000, g.dv)
+    let i: u64 = 0
+    while i < n {
+        if i + 16 <= n {
+            // Most of it lies under the moth.
+            let some = std.simd.u32x4.load(row, i * 4) & std.simd.u32x4.load(row, i * 4 + 16) & std.simd.u32x4.load(row, i * 4 + 32) & std.simd.u32x4.load(row, i * 4 + 48)
+            if ((some >> 24) == solid).all() {
+                u = u + (du << 2) + std.simd.i32x4.splat(g.eu * 6)
+                du = du + (eu << 2)
+                v += dv * 4 + g.ev * 6
+                dv += g.ev * 4
+                i += 16
+                continue
+            }
+        }
+        let under = std.simd.u32x4.load(row, i * 4)
+        let gone = under >> 24
+        if (gone != solid).any() {
+            let line = cloth.at + (v >> 16).to_u32().to_u64() * cloth.stride
+            let at = (u >> 16).to_array()
+            let a = std.simd.u32x4.from_array([
+                std.bytes.load_u32_le(mem, ((line + at[0].to_u32().to_u64()) & (STORE - 1)) * 4), std.bytes.load_u32_le(mem, ((line + at[1].to_u32().to_u64()) & (STORE - 1)) * 4),
+                std.bytes.load_u32_le(mem, ((line + at[2].to_u32().to_u64()) & (STORE - 1)) * 4), std.bytes.load_u32_le(mem, ((line + at[3].to_u32().to_u64()) & (STORE - 1)) * 4),
+            ]) >> 24
+            std.simd.u32x4.store(under + shade_add(n - i, a, all, gone), mut row, i * 4)
+        }
+        u = u + du
+        du = du + eu
+        v += dv
+        dv += g.ev
+        i += 4
+    }
+}
+/// What a shadow of this alpha adds where `gone` has been painted already.
+@inline(always) @overflow(wrap)
+priv fn shade(a: simd<u32, 4>, all: simd<u32, 4>, gone: simd<u32, 4>) -> simd<u32, 4> {
+    let half = std.simd.u32x4.splat(128)
+    let cover = ((a * all + half) >> 8) * (std.simd.u32x4.splat(255) - gone)
+    let out = (cover + (cover >> 8) + half) >> 8
+    let ink = (out * std.simd.u32x4.splat(8) + half) >> 8
+    (out << 24) | (ink << 16) | (ink << 8) | ink
+}

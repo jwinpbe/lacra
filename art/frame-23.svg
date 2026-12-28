@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 208" role="img" aria-labelledby="title desc">
+  <title id="title">The missing contrast in frame 23</title>
+  <desc id="desc">Of 48 frames, 47 scored 100. Frame 23 scored 47.67. The mean was 98.91.</desc>
+  <defs>
+    <pattern id="strip" x="48" y="58" width="23" height="104" patternUnits="userSpaceOnUse">
+      <rect width="20" height="104" fill="#342128"/>
+      <rect width="20" height="4" fill="#fff1da"/>
+      <path d="M0 10H20M0 98H20" stroke="#58323b" stroke-dasharray="3 2" stroke-width="3"/>
+    </pattern>
+  </defs>
+  <path fill="#0e090c" d="M0 0H1200V208H0z"/>
+  <path fill="url(#strip)" d="M48 58H577V162H48zM600 58H1149V162H600z"/>
+  <path fill="#c0121c" d="M577 112H597V162H577z"/>
+  <path stroke="#c0121c" stroke-width="2" fill="none" d="M587 106V31H611"/>
+  <g font-family="monospace" font-weight="bold" font-size="21" fill="#fff1da">
+    <text x="48" y="38">24 FPS  /  48 FRAMES</text>
+    <text x="623" y="38" fill="#fff1da">23  /  47.67</text>
+    <text x="1149" y="38" text-anchor="end">MEAN  98.91</text>
+    <g font-size="18" fill="#d6b7ac">
+      <text x="48" y="190">00</text><text x="324" y="190">12</text>
+      <text x="600" y="190">24</text><text x="876" y="190">36</text>
+      <text x="1149" y="190" text-anchor="end">47</text>
+    </g>
+  </g>
+</svg>

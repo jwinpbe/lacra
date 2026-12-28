@@ -1,0 +1,69 @@
+/// What the page calls. Pictures are tightly packed sRGB RGBA, `w` by `h`. A score that isn't a
+/// number means the picture can't be used.
+namespace web
+
+/// One picture being fitted, kept between tries, and the last JPEG tried.
+priv struct Bench { original: lacra.Original, ws: lacra.MetricWorkspace, jpeg: Vec<u8> }
+
+/// Decodes the PNG, JPEG or WebP file in `file` into `out`, upright. Returns its width, or 0 if it
+/// can't, or if `out` isn't the picture's size.
+@export("lacra_read")
+pub fn read(file: [u8], mut out: [u8]) -> u32 {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let picture = lacra.read_srgb(file.to_vec())?
+            if picture.pixels.len() != out.len() { return 0 }
+            let _ = std.slice.copy_bytes(mut out, picture.pixels)
+            picture.w
+        } catch { _ => 0 }
+    }
+}
+
+/// Prepares `original` and returns a handle for [[try_quality]], or 0.
+@export("lacra_open")
+pub fn open(original: [u8], w: u32, h: u32) -> u64 {
+    try {
+        let original = lacra.Original.new(original, w.to_u64(), h.to_u64())?
+        std.hot.box_new(Bench { original, ws: lacra.MetricWorkspace.new(), jpeg: [] })
+    } catch { _ => 0 }
+}
+
+/// Saves the picture as a JPEG at `quality`, 1 to 100, and scores it, as `lacra fit` does. `size`
+/// gets the length of the file, which waits for [[take]]. A file of `under` bytes or more isn't scored.
+@export("lacra_try")
+pub fn try_quality(handle: u64, quality: u32, subsampled: bool, under: u32, mut size: u32) -> f64 {
+    let .Some(bench) = std.hot.try_box_take<Bench>(handle) else { return std.f64.NAN }
+    defer std.hot.box_put(handle, move bench)
+    bench.jpeg = []
+    size = 0
+    provide { std.tasks.PoolTasks } {
+        try {
+            let lacra.Attempt { jpeg, score } = bench.original.attempt(quality, subsampled, mut bench.ws, under.to_u64())?
+            size = jpeg.len().to_u32()
+            bench.jpeg = move jpeg
+            score ?? std.f64.NAN
+        } catch { _ => std.f64.NAN }
+    }
+}
+
+/// Copies the last JPEG into `out`, which is as long as it is, and lets go of it.
+@export("lacra_take")
+pub fn take(handle: u64, mut out: [u8]) {
+    let .Some(bench) = std.hot.try_box_take<Bench>(handle) else { return }
+    let _ = std.slice.copy_bytes(mut out, bench.jpeg)
+    bench.jpeg = []
+    std.hot.box_put(handle, move bench)
+}
+
+/// Paints where the JPEG `copy` went wrong into `out`, as RGBA.
+@export("lacra_heat")
+pub fn heat(original: [u8], w: u32, h: u32, copy: [u8], mut out: [u8]) -> f64 {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let back = image.jpeg_decode(copy, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }, 8)?
+            let heat = lacra.heat_pixels(original, back.pixels, w.to_u64(), h.to_u64(), .Rgba8)?
+            let _ = std.slice.copy_bytes(mut out, heat.paint())
+            heat.score
+        } catch { _ => std.f64.NAN }
+    }
+}

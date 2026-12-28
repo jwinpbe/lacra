@@ -1,0 +1,7 @@
+/// Lacra for the browser, as WebAssembly.
+Package {
+    name: "web"
+    deps: [Dep { name: "lacra" }, Dep { name: "image", source: .Blood }]
+    caps: [.Fs, .Stdio, .Process, .Scheduler]
+    ffi: Ffi { symbols: ["lacra_*"] }
+}

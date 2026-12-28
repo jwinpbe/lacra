@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Stands in for wasm-ld. Blood hands it LLVM bitcode, and on the way through every eight-lane fused
+# multiply-add becomes two of WebAssembly's relaxed ones, which Blood can't ask for itself.
+set -euo pipefail
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+args=()
+for a in "$@"; do
+    case $a in
+    @*)
+        while read -r object; do
+            if llvm-dis "$object" -o "$tmp/in.ll" && grep -q '@llvm.fma.v8f32' "$tmp/in.ll"; then
+                object=$tmp/$(basename "$object")
+                {
+                    # The last lines are a summary of the module, which opt writes again.
+                    sed -e '/^\^/d' -e '/^declare .*@llvm.fma.v8f32/d' \
+                        -e 's/@llvm.fma.v8f32/@relaxed_fma/' -e 's/+simd128/+simd128,+relaxed-simd/' "$tmp/in.ll"
+                    cat <<'LL'
+declare <4 x float> @llvm.wasm.relaxed.madd.v4f32(<4 x float>, <4 x float>, <4 x float>)
+define internal <8 x float> @relaxed_fma(<8 x float> %a, <8 x float> %b, <8 x float> %c) alwaysinline "target-features"="+simd128,+relaxed-simd" {
+  %al = shufflevector <8 x float> %a, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %ah = shufflevector <8 x float> %a, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %bl = shufflevector <8 x float> %b, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %bh = shufflevector <8 x float> %b, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %cl = shufflevector <8 x float> %c, <8 x float> poison, <4 x i32> <i32 0, i32 1, i32 2, i32 3>
+  %ch = shufflevector <8 x float> %c, <8 x float> poison, <4 x i32> <i32 4, i32 5, i32 6, i32 7>
+  %l = call <4 x float> @llvm.wasm.relaxed.madd.v4f32(<4 x float> %al, <4 x float> %bl, <4 x float> %cl)
+  %h = call <4 x float> @llvm.wasm.relaxed.madd.v4f32(<4 x float> %ah, <4 x float> %bh, <4 x float> %ch)
+  %r = shufflevector <4 x float> %l, <4 x float> %h, <8 x i32> <i32 0, i32 1, i32 2, i32 3, i32 4, i32 5, i32 6, i32 7>
+  ret <8 x float> %r
+}
+LL
+                } | opt -passes='thinlto-pre-link<O3>' -module-summary -module-hash -o "$object"
+                touch "$tmp/relaxed"
+            fi
+            echo "$object"
+        done < "${a#@}" > "$tmp/objects"
+        [ -e "$tmp/relaxed" ] || { echo "no fused multiply-add to relax" >&2; exit 1; }
+        args+=("@$tmp/objects") ;;
+    --mllvm=-mattr=*) args+=("$a,+relaxed-simd") ;;
+    *) args+=("$a") ;;
+    esac
+done
+wasm-ld "${args[@]}"

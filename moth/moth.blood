@@ -1,0 +1,207 @@
+/// A whole moth, from the body back to the hind wings.
+namespace moth
+
+priv const COLUMNS: u64 = 28
+priv const ROWS: u64 = 6
+/// The order the wings are painted in, which is nearest first.
+priv const WINGS: [(u64, f32); 4] = [(FORE, 1.0), (FORE, -1.0), (HIND, 1.0), (HIND, -1.0)]
+
+/// How a wing or a body lies on the canvas. The corners are shared, so neighbouring pieces meet exactly.
+priv struct Mesh { nodes: Vec<Node>, ys: [f32; 8], rows: u64, columns: u64 }
+
+
+/// Which pieces of a layer have anything printed on them.
+priv fn printed(px: [u8], s: Sheet) -> Vec<bool> {
+    let full: Vec<bool> = Vec.filled(COLUMNS * ROWS, false)
+    let near: i64 = 8
+    let w = (s.stride - 2 * PAD).to_i64()
+    let h = (s.rows - 2 * PAD).to_i64()
+    for y in 0..h {
+        for x in 0..w {
+            if px[(s.at + (y.to_u64() + PAD) * s.stride + x.to_u64() + PAD) * 4 + 3] == 0 { continue }
+            for (dx, dy) in [(-near, -near), (near, -near), (-near, near), (near, near)] {
+                let i = std.num.clamp(x + dx, 0, w - 1).to_u64() * COLUMNS / w.to_u64()
+                let j = std.num.clamp(y + dy, 0, h - 1).to_u64() * ROWS / h.to_u64()
+                full[j * COLUMNS + i] = true
+            }
+        }
+    }
+    full
+}
+
+/// Where a wing starts along its hinge and how far it goes. What is printed before it lies under the body.
+priv fn reach(which: u64) -> (f32, f32) {
+    let l = LAYERS[which]
+    (8.0, l.x + l.w - 8.0)
+}
+
+/// Works out where the corners of one layer land.
+priv fn lay(s: Stance, which: u64, side: f32, mut m: Mesh) {
+    let l = LAYERS[which]
+    let up = upright(s)
+    if which == BODY {
+        m.columns = 1
+    } else if up {
+        // Every two columns make a curve.
+        m.columns = 8
+    } else {
+        // A still wing needs few strips, and one that beats as many as WebGL's.
+        let beat = s.p.beat.abs()
+        let turn = 0.0021 * beat
+        let bend = 2.0 * turn + 536.0 * turn * turn + 0.0024 * beat + 0.0013 * std.f32.min(1.0, (s.p.rest + s.p.yaw).abs() + beat)
+        // No strip may leave its curve by more than two thirds of a pixel.
+        let most = l.w * (bend * s.p.size / 5.2).sqrt()
+        m.columns = if most <= 4.0 { 4 } else { if most <= 7.0 { 7 } else { if most <= 14.0 { 14 } else { COLUMNS } } }
+    }
+    let rows = if which == BODY || still(s.p) { 1 } else { ROWS }
+    let n: u64 = 0
+    for j in 0..rows + 1 {
+        let y = l.y + l.h * j.to_f32() / rows.to_f32()
+        if !up && n > 0 && s.p.reveal > m.ys[n - 1] && s.p.reveal < y {
+            m.ys[n] = s.p.reveal
+            n += 1
+        }
+        m.ys[n] = y
+        n += 1
+    }
+    m.rows = n - 1
+    m.nodes.clear()
+    let (x, w) = if up && which != BODY { reach(which) } else { (l.x, l.w) }
+    for j in 0..n {
+        for i in 0..m.columns + 1 {
+            m.nodes.push(land(s, which, side, x + w * i.to_f32() / m.columns.to_f32(), m.ys[j]))
+        }
+    }
+}
+
+/// How many halvings by the root of two bring `dense` texels to a pixel down to what WebGL reads there.
+priv fn step(dense: f32) -> u64 {
+    std.f32.clamp((2.0 * std.f32.min(4.0, std.f32.log2(std.f32.max(dense, 0.001)) - 0.6)).round(), 0.0, 8.0).to_u64()
+}
+
+/// The brightness and alpha on one side of the reading line, or nothing if it can't show.
+priv fn tone(p: Pose, below: bool, share: f32) -> Option<(f32, f32)> {
+    let bright = if below { p.was } else { p.now }
+    let alpha = share * std.f32.clamp(p.alpha * bright, 0.0, 1.0)
+    if alpha * 256.0 < 1.0 { return .None }
+    .Some((bright, alpha))
+}
+
+priv fn ink_of(p: Pose, tinted: bool, bright: f32, veil: f32, holes: bool) -> Ink {
+    if tinted { Ink { tinted, r: p.tint.0, g: p.tint.1, b: p.tint.2, veil, gain: std.f32.max(bright, 1.0), holes } } else { Ink { veil, holes: holes && veil < 1.0, ..PRINTED } }
+}
+
+priv fn sane(p: Pose) -> bool { (p.x + p.y + p.size + p.rest + p.beat + p.phase + p.pitch + p.yaw + p.roll + p.look.0 + p.look.1 + p.open).is_finite() && p.size > 0.001 }
+
+/// Whether a piece from `top` to `low` of its layer's height has print on it.
+priv fn worth(full: Vec<bool>, columns: u64, i: u64, top: f32, low: f32) -> bool {
+    let each = COLUMNS / columns
+    let last = std.num.min((low * ROWS.to_f32() - 0.001).to_u64(), ROWS - 1)
+    for r in (top * ROWS.to_f32() + 0.001).to_u64()..last + 1 {
+        for c in i * each..(i + 1) * each { if full[r * COLUMNS + c] { return true } }
+    }
+    false
+}
+
+/// Fetches the sheet for one piece on one side of the reading line, and its alpha.
+priv fn sheet_for(mut d: Drawer, s: Stance, which: u64, thin: f32, below: bool, tinted: bool, share: f32) -> Option<(u64, f32)> {
+    let .Some((bright, alpha)) = tone(s.p, below, share) else { return .None }
+    let tall = step(DENSE / s.p.size)
+    let wide = std.num.max(tall, step(thin))
+    let ink = ink_of(s.p, tinted, bright, 1.0, alpha < 1.0)
+    .Some((fetch(mut d, which, tall, wide, ink), alpha))
+}
+
+/// Paints one layer in one ink. `share` is how much of it covers what lies behind.
+priv fn layer(mut out: Vec<Slab>, h: f32, mut d: Drawer, s: Stance, which: u64, m: Mesh, full: Vec<bool>, tinted: bool, share: f32) {
+    let l = LAYERS[which]
+    let middle = m.rows / 2 * (m.columns + 1)
+    let i = m.columns
+    while i > 0 {
+        i -= 1
+        let a = m.nodes[middle + i]
+        let b = m.nodes[middle + i + 1]
+        // A wing seen from its edge has a whole strip in a pixel.
+        let thin = DENSE * l.w / m.columns.to_f32() / std.f32.max(std.f32.hypot(b.x - a.x, b.y - a.y), 0.01)
+        let j = m.rows
+        while j > 0 {
+            j -= 1
+            let mid = (m.ys[j] + m.ys[j + 1]) * 0.5
+            if !worth(full, m.columns, i, (m.ys[j] - l.y) / l.h, (m.ys[j + 1] - l.y) / l.h) { continue }
+            let .Some((at, alpha)) = sheet_for(mut d, s, which, thin, !(mid < s.p.reveal), tinted, share) else { continue }
+            let c = d.sheets.view_of()[at]
+            let u0 = l.w * i.to_f32() / m.columns.to_f32() * c.su + ZERO
+            let u1 = l.w * (i + 1).to_f32() / m.columns.to_f32() * c.su + ZERO
+            let v0 = (m.ys[j] - l.y) * c.sv + ZERO
+            let v1 = (m.ys[j + 1] - l.y) * c.sv + ZERO
+            piece(mut out, h, m, i, j, (u0, u1, v0, v1), cloth_of(c), alpha, s.p.shadow > 0.5)
+        }
+    }
+}
+
+/// One piece of a mesh.
+priv fn piece(mut out: Vec<Slab>, h: f32, m: Mesh, i: u64, j: u64, uv: (f32, f32, f32, f32), c: Cloth, alpha: f32, flat: bool) {
+    let row = m.columns + 1
+    slabs(mut out, [
+        corner(m.nodes[j * row + i], uv.0, uv.2), corner(m.nodes[j * row + i + 1], uv.1, uv.2),
+        corner(m.nodes[(j + 1) * row + i + 1], uv.1, uv.3), corner(m.nodes[(j + 1) * row + i], uv.0, uv.3),
+    ], c, alpha, flat, h)
+}
+@inline(always)
+priv fn corner(n: Node, u: f32, v: f32) -> Corner { Corner { x: n.x, y: n.y, u, v, lit: n.lit } }
+
+/// Lays one layer of a moth that beats and stands upright.
+priv fn bent(mut out: Vec<Bend>, h: f32, mut d: Drawer, s: Stance, which: u64, at_mesh: u64, m: Mesh, tinted: bool, share: f32) {
+    let l = LAYERS[which]
+    let cut = s.p.reveal > l.y && s.p.reveal < l.y + l.h
+    let (start, all) = reach(which)
+    let across = all / m.columns.to_f32()
+    let row = m.columns + 1
+    let middle = m.rows / 2 * row
+    let i = m.columns
+    while i > 0 {
+        i -= 2
+        let .Some((first, last)) = bend_rows(m, i, 3, h) else { continue }
+        let (a, b, c) = (m.nodes[middle + i], m.nodes[middle + i + 1], m.nodes[middle + i + 2])
+        let thin = DENSE * across * 2.0 / std.f32.max(std.f32.hypot(b.x - a.x, b.y - a.y) + std.f32.hypot(c.x - b.x, c.y - b.y), 0.01)
+        for below in [false, true] {
+            if !cut && below != (s.p.reveal <= l.y) { continue }
+            let .Some((at, alpha)) = sheet_for(mut d, s, which, thin, below, tinted, share) else { continue }
+            let c = d.sheets.view_of()[at]
+            let line = (s.p.reveal - l.y) * c.sv + ZERO
+            out.push(Bend {
+                mesh: at_mesh, column: i, u0: (start - l.x + across * i.to_f32()) * c.su + ZERO, du: across * c.su, sv: c.sv, vy: l.y, from_v: 0.0,
+                cloth: cloth_of(c), first, last,
+                above: if cut && below { line } else { -1e9 }, below: if cut && !below { line } else { 1e9 }, alpha, flat: s.p.shadow > 0.5,
+            })
+        }
+    }
+}
+
+/// Lays one layer of a moth that isn't beating, or both wings of a side as one.
+priv fn flat(mut out: Vec<Pane>, hulls: [Hull; 4], h: f32, mut d: Drawer, s: Stance, which: u64, side: f32, tinted: bool, share: f32) {
+    let l = LAYERS[which]
+    let cut = s.p.reveal > l.y && s.p.reveal < l.y + l.h
+    let tall = step(DENSE / s.p.size)
+    let box = (l.x, l.y, l.x + l.w, l.y + l.h)
+    for below in [false, true] {
+        // Above the line it shows what the step has done, and below it what the last one left.
+        if !cut && below != (s.p.reveal <= l.y) { continue }
+        let .Some((bright, alpha)) = tone(s.p, below, share) else { continue }
+        // A pair that darkens itself has its alpha in the print.
+        let veil = if which == PAIR && alpha < 1.0 { (alpha * 64.0).round() / 64.0 } else { 1.0f32 }
+        let ink = ink_of(s.p, tinted, bright, veil, which != BODY && (if which == PAIR { veil } else { alpha }) < 1.0)
+        // The shadow of a tilted moth isn't darker where its wings overlap. Hardly any of it shows.
+        let turned: Option<u64> = if s.p.roll != 0.0 && (which == PAIR || which == BODY) && !cut && !tinted && (alpha == 1.0 || s.p.shadow > 0.5) { turn(mut d, which, side, s.p.roll, tall) } else { .None }
+        let clipped: Option<bool> = if cut { .Some(below) } else { .None }
+        let made = if turned is .Some(i) {
+            let t = d.turned.view_of()[i]
+            pane(s, which, side, cloth_of(t.sheet), t.sheet.su, t.sheet.sv, box, (0.0, 0.0), h, hulls[which], .Some(t), alpha, clipped)
+        } else {
+            let at = fetch(mut d, which, tall, tall, ink)
+            let c = d.sheets.view_of()[at]
+            pane(s, which, side, cloth_of(c), c.su, c.sv, box, (0.0, 0.0), h, hulls[which], .None, if veil < 1.0 { 1.0 } else { alpha }, clipped)
+        }
+        if made is .Some(p) { out.push(move p) }
+    }
+}

@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+<rect width="64" height="64" rx="14" fill="#0e0e0e"/>
+<path d="M31 35H11C6 41 9 50 19 56 26 54 31 50 31 46Z" fill="#c0121c"/><circle cx="18" cy="44" r="5" fill="#7a0d14"/>
+<path d="M31 21C25 13 16 8 4 8 4 19 6 29 11 36H31Z" fill="#f2e6d0"/>
+<circle cx="16.500" cy="24" r="8" fill="#0e0e0e"/><circle cx="16.500" cy="24" r="4.800" fill="#c0121c"/><circle cx="18" cy="22.300" r="1.700" fill="#f2e6d0"/>
+<path d="M32 19Q28 22 28 28V46L32 52Z" fill="#7a0d14"/>
+<path d="M52 8h8v4H52zM44 12h16v4H44zM36 16h8v4H36zM52 16h8v4H52zM36 20h4v4H36zM48 20h4v4H48zM56 20h4v4H56zM36 24h4v4H36zM56 24h4v4H56zM36 28h8v4H36zM52 28h4v4H52zM36 32h20v4H36z" fill="#f2e6d0"/>
+<path d="M44 16h8v4H44zM40 20h4v4H40zM52 20h4v4H52zM40 24h4v4H40zM52 24h4v4H52zM44 28h8v4H44z" fill="#0e0e0e"/>
+<path d="M32 20h4v4H32zM32 24h4v4H32zM32 28h4v4H32zM32 32h4v4H32zM32 36h4v4H32zM32 40h4v4H32zM44 40h8v4H44zM32 44h4v4H32zM44 44h8v4H44zM32 48h4v4H32z" fill="#7a0d14"/>
+<path d="M44 20h4v4H44zM44 24h8v4H44zM36 36h20v4H36zM36 40h8v4H36zM52 40h4v4H52zM36 44h8v4H36zM52 44h4v4H52zM40 48h16v4H40zM44 52h8v4H44z" fill="#c0121c"/>
+</svg>

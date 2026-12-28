@@ -1,0 +1,151 @@
+/// The way for a moth that beats and stands upright. The lines of a wing's mesh that run down it cross every row of the
+/// canvas once, so a row goes from line to line, two at a time, on a curve through all three.
+namespace moth
+
+/// Two columns of a mesh, from `column` on.
+priv struct Bend {
+    mesh: u64, column: u64, u0: f32, du: f32, sv: f32, vy: f32, from_v: f32, cloth: Cloth,
+    first: u64, last: u64, above: f32, below: f32, alpha: f32, flat: bool,
+}
+
+/// Whether the lines of a mesh all run down.
+priv fn upright(s: Stance) -> bool { s.p.roll.abs() < 0.5 && s.p.pitch.abs() < 0.5 }
+
+/// The rows of the canvas touched by columns `from..from + span` of an upright mesh, or nothing if off-canvas.
+priv fn bend_rows(m: Mesh, from: u64, span: u64, h: f32) -> Option<(u64, u64)> {
+    let row = m.columns + 1
+    let (low, high): (f32, f32) = (1e9, -1e9)
+    for c in 0..span {
+        low = std.f32.min(low, m.nodes[from + c].y)
+        high = std.f32.max(high, m.nodes[m.rows * row + from + c].y)
+    }
+    low = std.f32.max(low.floor(), 0.0)
+    high = std.f32.min(high.ceil(), h)
+    if !(low < high) { return .None }
+    .Some((low.to_u64(), high.to_u64()))
+}
+
+/// Point `column` of the line at height `y`, starting from row `r`: where it lies, the texel there and its light.
+@inline(always)
+priv fn line_at(m: Mesh, column: u64, y: f32, mut r: u64) -> (f32, f32, f32) {
+    let row = m.columns + 1
+    while r + 1 < m.rows && m.nodes[(r + 1) * row + column].y <= y { r += 1 }
+    let a = m.nodes[r * row + column]
+    let b = m.nodes[(r + 1) * row + column]
+    let t = (y - a.y) / std.f32.max(b.y - a.y, 0.001)
+    (a.x + (b.x - a.x) * t, m.ys[r] + (m.ys[r + 1] - m.ys[r]) * t, a.lit + (b.lit - a.lit) * t)
+}
+
+/// Paints the rows of two columns that lie in the band from `top` to `end`.
+@inline(never)
+priv fn swing(mut px: [u8], wide: u64, top: u64, end: u64, p: Bend, m: Mesh, store: [u8], broad: [(f64, f64)]) {
+    let (r0, r1, r2): (u64, u64, u64) = (0, 0, 0)
+    for row in std.num.max(top, p.first)..std.num.min(end, p.last) {
+        let y = row.to_f32() + 0.5
+        let a = line_at(m, p.column, y, mut r0)
+        let b = line_at(m, p.column + 1, y, mut r1)
+        let c = line_at(m, p.column + 2, y, mut r2)
+        let v0 = (a.1 - p.vy) * p.sv + ZERO - p.from_v
+        let v1 = (b.1 - p.vy) * p.sv + ZERO - p.from_v
+        let v2 = (c.1 - p.vy) * p.sv + ZERO - p.from_v
+        let (one, two) = (b.0 - a.0, c.0 - b.0)
+        let bowed = one * two > 0.0 && one.abs() < two.abs() * 1.6 && two.abs() < one.abs() * 1.6
+        let pa = Corner { x: a.0, y, u: p.u0, v: v0, lit: a.2 }
+        let pb = Corner { x: b.0, y, u: p.u0 + p.du, v: v1, lit: b.2 }
+        let pc = Corner { x: c.0, y, u: p.u0 + 2.0 * p.du, v: v2, lit: c.2 }
+        if bowed {
+            if one > 0.0 { stretch(mut px, wide, row, p, pa, pb, pc, store, broad) } else { stretch(mut px, wide, row, p, pc, pb, pa, store, broad) }
+        } else {
+            // It folds here, or nearly: straight from line to line.
+            for (q, r) in [(pa, pb), (pb, pc)] {
+                let mid = Corner { x: (q.x + r.x) * 0.5, y, u: (q.u + r.u) * 0.5, v: (q.v + r.v) * 0.5, lit: (q.lit + r.lit) * 0.5 }
+                if q.x < r.x { stretch(mut px, wide, row, p, q, mid, r, store, broad) } else { stretch(mut px, wide, row, p, r, mid, q, store, broad) }
+            }
+        }
+    }
+}
+
+/// Paints one row from `a` over `b` to `c`, which lie from left to right.
+@inline(always)
+priv fn stretch(mut px: [u8], wide: u64, row: u64, p: Bend, a: Corner, b: Corner, c: Corner, store: [u8], broad: [(f64, f64)]) {
+    let x0 = std.f32.max((a.x - 0.5).ceil(), 0.0)
+    let x1 = std.f32.min((c.x - 0.5).ceil(), wide.to_f32())
+    if !(x0 < x1) || c.x - a.x < 0.01 { return }
+    // Newton's form of the curve through three points.
+    let s1 = 1.0 / std.f32.max(b.x - a.x, 0.001)
+    let s2 = 1.0 / std.f32.max(c.x - b.x, 0.001)
+    let s3 = 1.0 / (c.x - a.x)
+    let (u1, v1) = ((b.u - a.u) * s1, (b.v - a.v) * s1)
+    let cu = ((c.u - b.u) * s2 - u1) * s3
+    let cv = ((c.v - b.v) * s2 - v1) * s3
+    // The print of the rows it crosses starts and ends somewhere, and the rest is empty.
+    let deep = (p.cloth.rows - 1).to_f32()
+    let low_v = std.f32.min(std.f32.min(a.v, b.v), c.v)
+    let high_v = std.f32.max(std.f32.max(a.v, b.v), c.v)
+    if high_v < 0.0 || low_v > deep { return }
+    let r0 = std.f32.max(low_v, 0.0).to_i32().to_u32().to_u64()
+    let r1 = std.f32.min(high_v, deep).to_i32().to_u32().to_u64()
+    if r1 - r0 < 24 {
+        let (low, high) = hem_span(broad, p.cloth, r0, r1)
+        if low > high { return }
+        // On the straight line from end to end, with room for the bow.
+        let slope = (c.u - a.u) * s3
+        if slope.abs() > 0.01 {
+            let e1 = (low.to_f32() - a.u) / slope
+            let e2 = (high.to_f32() - a.u) / slope
+            let room = 1.5 + (cu * 0.25 / slope / s3 / s3).abs()
+            x0 = std.f32.max(x0, (a.x + std.f32.min(e1, e2) - room).ceil())
+            x1 = std.f32.min(x1, (a.x + std.f32.max(e1, e2) + room).ceil())
+        }
+    }
+    let above = std.f32.max(p.above, 0.0)
+    let below = std.f32.min(p.below, deep - 1.0)
+    if low_v < above || high_v > below {
+        // The end of the sheet or the reading line crosses the row.
+        let slope = (c.v - a.v) * s3
+        for (line, under) in [(above, true), (below, false)] {
+            if slope.abs() < 1e-5 {
+                if (a.v >= line) != under { return }
+                continue
+            }
+            let at = a.x + (line - a.v) / slope - 0.5
+            if (slope > 0.0) == under { x0 = std.f32.max(x0, at.ceil()) } else { x1 = std.f32.min(x1, at.ceil()) }
+        }
+    }
+    if !(x0 < x1) { return }
+    let n = x1 - x0
+    let start = x0 + 0.5 - a.x
+    let bu = u1 + cu * (2.0 * start - (b.x - a.x))
+    let bv = v1 + cv * (2.0 * start - (b.x - a.x))
+    let ua = a.u + u1 * start + cu * start * (start - (b.x - a.x))
+    let va = a.v + v1 * start + cv * start * (start - (b.x - a.x))
+    let k: f32 = 65536.0
+    let count = n.to_i32().to_u32().to_u64()
+    let dl = (c.lit - a.lit) * s3
+    if (bv + cv * n).abs() > 0.1 && !p.flat {
+        // The rows of the sheet run across those of the canvas: every pixel gets its own, sixteen at a time along the curve.
+        let i: u64 = 0
+        while i < count {
+            let some = std.num.min(count - i, 16)
+            let x = i.to_f32()
+            let o = some.to_f32()
+            let from = (row * wide + x0.to_i32().to_u32().to_u64() + i) * 4
+            thread(mut px[from..from + some * 4 + SPARE], some, store, p.cloth, Weave {
+                u: ((ua + bu * x + cu * x * x) * k).to_i32(), v: ((va + bv * x + cv * x * x) * k).to_i32(), du: ((bu + cu * (2.0 * x + o)) * k).to_i32(), dv: ((bv + cv * (2.0 * x + o)) * k).to_i32(),
+                lit: a.lit + dl * (start + x), dlit: dl, alpha: p.alpha,
+            })
+            i += 16
+        }
+        return
+    }
+    let g = Glide {
+        u: std.simd.i32x4.from_array([(ua * k).to_i32(), ((ua + bu + cu) * k).to_i32(), ((ua + 2.0 * bu + 4.0 * cu) * k).to_i32(), ((ua + 3.0 * bu + 9.0 * cu) * k).to_i32()]),
+        du: std.simd.i32x4.from_array([((4.0 * bu + 16.0 * cu) * k).to_i32(), ((4.0 * bu + 24.0 * cu) * k).to_i32(), ((4.0 * bu + 32.0 * cu) * k).to_i32(), ((4.0 * bu + 40.0 * cu) * k).to_i32()]),
+        eu: (32.0 * cu * k).round().to_i32(),
+        v: ((va + 1.5 * bv + 2.25 * cv) * k).to_i32(), dv: ((4.0 * bv + 28.0 * cv) * k).to_i32(), ev: (32.0 * cv * k).round().to_i32(),
+    }
+    let from = (row * wide + x0.to_i32().to_u32().to_u64()) * 4
+    if p.flat { dusk(mut px[from..from + count * 4 + SPARE], count, store, p.cloth, g, p.alpha) } else {
+        glide(mut px[from..from + count * 4 + SPARE], count, store, p.cloth, g, (a.lit + dl * start) * p.alpha, dl * p.alpha, p.alpha)
+    }
+}
