@@ -1,0 +1,49 @@
+/// A snapshot is a picture somebody looked at and kept. Exact comparison breaks on every harmless
+/// rounding change, so this asks what a person would see instead: SSIMULACRA 2, where 90 is
+/// about the point nobody can tell two pictures apart side by side.
+namespace lacra.snapshot
+
+/// Fails the calling test unless `got` looks like the PNG at `path`: a score of `at_least`, where
+/// 100 is identical. Relative paths start where `blood test` was run.
+///
+/// A failure leaves two pictures beside the snapshot and names them: `NAME.new.png` is `got`, and
+/// `NAME.heat.png` shows where it went wrong. Set `LACRA_UPDATE=1` to keep `got` as the
+/// snapshot instead.
+pub fn check(got: image.Image, path: str, at_least: f64 = 90.0)
+    needs { std.test.Asserts, std.sys.Fs, std.sys.Env, std.tasks.Tasks }
+    fails { std.sys.IoError, image.Error }
+{
+    if std.sys.Env.var("LACRA_UPDATE") is .Some("1") {
+        std.sys.Fs.write(path, image.png_encode(got)?)?
+        return
+    }
+    if complaint(got, path, at_least)? is .Some(why) { std.test.fail_msg(why) }
+}
+
+/// What is wrong with `got`, if anything. The pictures are written first, because a failed check
+/// ends the test on the spot.
+priv fn complaint(got: image.Image, path: str, at_least: f64) -> Option<str>
+    needs { std.sys.Fs, std.tasks.Tasks }
+    fails { std.sys.IoError, image.Error }
+{
+    let stem = std.text.strip_suffix(path, ".png") ?? path.clone()
+    let kept = "$stem.new.png"
+    if !std.sys.Fs.exists(path)? {
+        std.sys.Fs.write(kept, image.png_encode(got)?)?
+        return .Some("$path does not exist yet. Inspect $kept and rerun with LACRA_UPDATE=1 to accept it.")
+    }
+    let want = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+    if want.w != got.w || want.h != got.h {
+        std.sys.Fs.write(kept, image.png_encode(got)?)?
+        return .Some("$path is ${want.w}x${want.h}, got ${got.w}x${got.h}. Wrote $kept.")
+    }
+    // Under 8 pixels there is nothing to score, only the same or not.
+    let heat = lacra.heat_pixels(want.pixels, got.pixels, got.w.to_u64(), got.h.to_u64(), .Rgba8) catch {
+        _ => return if want.pixels == got.pixels { .None } else { .Some("$path is smaller than 8x8 and pixels differ.") }
+    }
+    if heat.score >= at_least { return .None }
+    let shown = "$stem.heat.png"
+    std.sys.Fs.write(kept, image.png_encode(got)?)?
+    std.sys.Fs.write(shown, heat.png()?)?
+    .Some("scored ${std.text.fmt_f64_fixed(heat.score, 2)} against $path (need ${std.text.fmt_f64_fixed(at_least, 2)}); wrote $kept and $shown")
+}

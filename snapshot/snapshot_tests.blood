@@ -1,0 +1,29 @@
+namespace lacra.snapshot
+
+priv fn scene(w: u32, h: u32, smudge: u8) -> image.Image {
+    let pixels: Vec<u8> = []
+    for y in 0..h { for x in 0..w {
+        let v = ((x * x + y * 3) & 255).to_u8()
+        pixels.push(v)
+        pixels.push(if x > w / 2 && y > h / 2 { v ^ smudge } else { v })
+        pixels.push(120)
+        pixels.push(255)
+    } }
+    image.Image { w, h, pixels }
+}
+
+test "a snapshot accepts what looks the same and shows what doesn't" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let good = scene(96, 64, 0)
+        assert complaint(good, "a.png", 90.0)? is .Some(first) && first.contains("a.new.png")
+        std.sys.Fs.write("a.png", std.sys.Fs.read("a.new.png")?)?
+        assert complaint(good, "a.png", 100.0)? is .None
+        assert complaint(scene(96, 64, 1), "a.png", 90.0)? is .None
+        assert !std.sys.Fs.exists("a.heat.png")?
+
+        assert complaint(scene(96, 64, 128), "a.png", 90.0)? is .Some(why) && why.contains("a.heat.png")
+        assert image.decode(std.sys.Fs.read("a.heat.png")?, image.Caps.default())?.w == 96
+        assert image.decode(std.sys.Fs.read("a.new.png")?, image.Caps.default())?.pixels == scene(96, 64, 128).pixels
+        assert complaint(scene(64, 64, 0), "a.png", 90.0)? is .Some(size) && size.contains("96x64")
+    }
+}

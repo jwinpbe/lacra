@@ -1,0 +1,5 @@
+/// Picture snapshots for `blood test`: does a frame still look like it should?
+Package {
+    name: "lacra.snapshot"
+    deps: [Dep { name: "lacra", caps: [.Fs, .Process, .Scheduler, .Stdio] }, Dep { name: "image", source: .Blood }]
+}
