@@ -604,7 +604,8 @@ h2{font-size:calc(var(--u)*10.6)}
 #race .blood{grid-column:2}
 .tally b{font-size:calc(var(--u)*17)}
 #race .blood b{font-size:calc(var(--u)*27)}
-.tally span{font-size:max(12px,var(--u)*3.5);margin-top:calc(var(--u)*2.4)}
+.tally span{font-size:max(min(12px,3.4vw),var(--u)*3.5);margin-top:calc(var(--u)*2.4)}
+#race .tally span{white-space:nowrap}
 .again{height:40px}
 #race .again{grid-column:1/-1}
 #needle{--w:calc(var(--u)*8)}
