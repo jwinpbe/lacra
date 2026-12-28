@@ -5,7 +5,7 @@
 
 # Lacra
 
-Shrink a picture and it loses something. Lacra is a program that tells you how much.
+Lacra is a quality checker for pictures and video. Shrink one and it tells you what you lost.
 
 Lacra runs **SSIMULACRA 2** on a pair of pictures or every frame of a video. A perfect match scores 100, and a rough enough copy goes below zero. Lacra can also draw a map of the damage, score pictures with **Butteraugli**, or look for the smallest JPEG that scores well enough.
 
