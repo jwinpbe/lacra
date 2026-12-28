@@ -1,0 +1,652 @@
+/// Compact streaming RFC 1950/1951 zlib inflater over recycled band buffers.
+///
+/// One table builder (12-bit lit/len with 2-literal and short match+dist fusion + 10-bit dist),
+/// one fast loop carrying the next lookup across refills and copies, and one careful canonical loop.
+namespace lacra
+
+priv const INF_LIT_BITS: u64 = 12
+priv const INF_DIST_BITS: u64 = 10
+priv const INF_WINDOW: u64 = 32_768
+
+// Packed u32 table entries:
+//   0x0xxxxxxx : 1-2 literals / raw sym -> bytes = (e >> 8) & 0xffff, count = (e >> 4) & 3, bits = e & 15
+//   0x1xxxxxxx : match length or dist   -> base = (e >> 8) & 0xffff, extra = (e >> 4) & 15, bits = e & 15
+//   0x2xxxxxxx : fused short match+dist -> dist_base = (e >> 13) & 0x7fff, run = ((e >> 8) & 31) + 3,
+//                                          dex = (e >> 4) & 15, before = e & 15
+//   0x3xxxxxxx : end of block           -> bits = e & 15
+//   0x40000000 : long (> root_bits) or invalid -> break to canonical decode
+priv const INF_TAG_BASE: u32 = 0x1000_0000
+priv const INF_TAG_FUSED: u32 = 0x2000_0000
+priv const INF_TAG_EOB: u32 = 0x3000_0000
+priv const INF_TAG_SLOW: u32 = 0x4000_0000
+
+@derive(Copy)
+priv struct InfBits { at: u64, buf: u64, cnt: u64 }
+
+@inline
+@overflow(wrap)
+priv fn inf_refill(src: [u8], mut b: InfBits) {
+    if src.len() - b.at >= 8u64 {
+        b.buf |= std.bytes.load_u64_le(src, b.at) << (b.cnt & 63u64)
+        b.at += (63u64 ^ (b.cnt & 63u64)) >> 3u64
+        b.cnt |= 56u64
+    } else {
+        while b.cnt < 56u64 && b.at < src.len() {
+            b.buf |= src[b.at].to_u64() << b.cnt
+            b.at += 1u64
+            b.cnt += 8u64
+        }
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn inf_read_bits(src: [u8], mut b: InfBits, n: u64) -> Option<u64> {
+    if b.cnt < n {
+        inf_refill(src, mut b)
+        if b.cnt < n { return .None }
+    }
+    let v = b.buf & ((1u64 << n) - 1u64)
+    b.buf >>= n
+    b.cnt -= n
+    .Some(v)
+}
+
+@inline
+priv fn inf_byte_pos(b: InfBits) -> u64 { b.at - (b.cnt >> 3u64) }
+
+/// Canonical Huffman state + root lookup table builder (shared by code-len, lit/len, and dist).
+priv struct InfHuff {
+    used: [u32; 16],
+    first: [u16; 17],
+    sorted: [u16; 288],
+}
+
+priv fn inf_huff_empty() -> InfHuff { InfHuff { used: [0u32; 16], first: [0u16; 17], sorted: [0u16; 288] } }
+
+/// The distance codes short enough to share a table entry with a length.
+priv struct ShortDists {
+    first: [u8; 16],
+    rev: [u16; 32],
+    ent: [u32; 32],
+    n: u64,
+}
+
+/// Checks `lengths` and gives each symbol its canonical code.
+@overflow(wrap)
+priv fn inf_huff_assign(lengths: [u8], allow_empty: bool, mut h: InfHuff) -> bool {
+    let n = lengths.len()
+    let counts = [0u32; 16]
+    for s in 0..n { counts[lengths[s].to_u64() & 15u64] += 1u32 }
+    h.used[0] = 0u32; h.first[0] = 0u16; h.first[1] = 0u16
+    let offsets = [0u32; 16]
+    let acc_used: u32 = 0u32; let acc_sym: u32 = 0u32
+    for len in 1..16u64 {
+        let c = counts[len]
+        acc_used += c << (15u64 - len).to_u32()
+        if acc_used > 32_768u32 { return false }
+        h.used[len] = acc_used; offsets[len] = acc_sym
+        acc_sym += c; h.first[len + 1u64] = acc_sym.to_u16()
+    }
+    let ok = acc_used == 32_768u32 || (acc_used == 16_384u32 && counts[1] == 1u32) || (allow_empty && acc_used == 0u32)
+    if !ok { return false }
+    for s in 0..n {
+        let w = lengths[s].to_u64() & 15u64
+        if w > 0u64 {
+            let idx = offsets[w].to_u64() & 511u64
+            if idx < 288u64 { h.sorted[idx] = s.to_u16() }
+            offsets[w] = (idx + 1u64).to_u32()
+        }
+    }
+    true
+}
+
+/// Pre-collects short distance symbols for lit+dist fusion when building the lit/len table.
+@overflow(wrap)
+priv fn inf_short_dists(dist_h: InfHuff, root_bits: u64, max_window: u64) -> ShortDists {
+    let sd = ShortDists { first: [0u8; 16], rev: [0u16; 32], ent: [0u32; 32], n: 0u64 }
+    if dist_h.used[15] == 0u32 { return sd }
+    for dw in 1..(root_bits + 1u64) {
+        sd.first[dw & 15u64] = sd.n.to_u8()
+        let lo = dist_h.first[dw & 15u64].to_u64(); let hi = dist_h.first[(dw + 1u64) & 15u64].to_u64()
+        if lo < hi && hi <= 288u64 {
+            let fwd = dist_h.used[(dw - 1u64) & 15u64] >> (15u64 - dw).to_u32()
+            for k in lo..hi {
+                let sym = dist_h.sorted[k].to_u64()
+                if sym <= 29u64 && sd.n < 32u64 {
+                    let dbase = std.compress.deflate.DIST_BASE[sym].to_u64()
+                    let dex = std.compress.deflate.DIST_EXTRA[sym].to_u64()
+                    if dbase + ((1u64 << dex) - 1u64) <= max_window {
+                        sd.rev[sd.n] = std.compress.deflate.reverse_bits(fwd, dw).to_u16()
+                        sd.ent[sd.n] = INF_TAG_FUSED | (dbase.to_u32() << 13u32) | (dex.to_u32() << 4u32)
+                        sd.n += 1u64
+                    }
+                }
+                fwd += 1u32
+            }
+        }
+        sd.first[(dw + 1u64) & 15u64] = sd.n.to_u8()
+    }
+    sd
+}
+
+/// Fills the entries where two literals fit in `len` bits.
+@overflow(wrap)
+priv fn inf_fuse_lit_pairs(len: u64, min_lit: u64, tmask: u64, sl_first: [u16; 16], sl_rev: [u16; 256], sl_b: [u8; 256], mut tbl: [u32]) {
+    for w1 in min_lit..(len - min_lit + 1u64) {
+        let w2 = len - w1
+        let a0 = sl_first[w1 & 15u64].to_u64(); let a1 = sl_first[(w1 + 1u64) & 15u64].to_u64()
+        let b0 = sl_first[w2 & 15u64].to_u64(); let b1 = sl_first[(w2 + 1u64) & 15u64].to_u64()
+        if a1 > 256u64 || b1 > 256u64 { continue }
+        for j in b0..b1 {
+            let r2 = sl_rev[j].to_u64() << w1
+            let c2 = (sl_b[j].to_u32() << 16u32) | 32u32 | len.to_u32()
+            for i in a0..a1 {
+                tbl[(r2 | sl_rev[i].to_u64()) & tmask] = c2 | (sl_b[i].to_u32() << 8u32)
+            }
+        }
+    }
+}
+
+/// Fills the entries where a short match and its distance fit in `len` bits.
+@overflow(wrap)
+priv fn inf_fuse_match_dist(
+    len: u64, tmask: u64, sm_n: u64, sm_rev: [u16; 24], sm_lw: [u8; 24], sm_lex: [u8; 24], sm_base: [u8; 24],
+    sd: ShortDists, mut tbl: [u32],
+) {
+    for mi in 0..sm_n {
+        let lw = sm_lw[mi].to_u64(); let lex = sm_lex[mi].to_u64()
+        let after_len = lw + lex
+        if after_len >= len { continue }
+        let dw = len - after_len
+        let d0 = sd.first[dw & 15u64].to_u64(); let d1 = sd.first[(dw + 1u64) & 15u64].to_u64()
+        if d0 >= d1 || d1 > 32u64 { continue }
+        let lrev = sm_rev[mi].to_u64(); let lbase = sm_base[mi].to_u64()
+        for exv in 0..(1u64 << lex) {
+            let prefix = lrev | (exv << lw)
+            let run_bits = ((lbase + exv - 3u64).to_u32() << 8u32) | len.to_u32()
+            for di in d0..d1 {
+                tbl[(prefix | (sd.rev[di].to_u64() << after_len)) & tmask] = sd.ent[di] | run_bits
+            }
+        }
+    }
+}
+
+/// Validates `lengths`, builds canonical decode arrays, and fills `tbl[0..(1 << root_bits)]`.
+/// `kind`: `0` = raw symbols (code-length), `1` = lit/len (optionally fused with `dist_h`), `2` = distance.
+@overflow(wrap)
+priv fn inf_huff_build(
+    lengths: [u8], root_bits: u64, kind: u8, allow_empty: bool, dist_h: InfHuff, max_window: u64,
+    mut h: InfHuff, mut tbl: [u32],
+) -> bool {
+    let tsize = 1u64 << root_bits
+    if lengths.len() > 288u64 || root_bits > 12u64 || tbl.len() < tsize { return false }
+    if !inf_huff_assign(lengths, allow_empty, mut h) { return false }
+    let sd = if kind == 1u8 { inf_short_dists(dist_h, root_bits, max_window) } else { ShortDists { first: [0u8; 16], rev: [0u16; 32], ent: [0u32; 32], n: 0u64 } }
+    let tmask = tsize - 1u64
+    tbl[0] = INF_TAG_SLOW
+    let sl_first = [0u16; 16]; let sl_rev = [0u16; 256]; let sl_b = [0u8; 256]; let sl_n: u64 = 0u64
+    let sm_rev = [0u16; 24]; let sm_lw = [0u8; 24]; let sm_lex = [0u8; 24]; let sm_base = [0u8; 24]; let sm_n: u64 = 0u64
+    let min_lit: u64 = root_bits + 1u64
+    let size: u64 = 1u64
+    for len in 1..(root_bits + 1u64) {
+        if size * 2u64 > tbl.len() { return false }
+        for i in 0..size { tbl[size + i] = tbl[i] }
+        size <<= 1u64
+        sl_first[len & 15u64] = sl_n.to_u16()
+        let lo = h.first[len & 15u64].to_u64()
+        let hi = h.first[(len + 1u64) & 15u64].to_u64()
+        if lo < hi && hi <= 288u64 {
+            let fwd = h.used[(len - 1u64) & 15u64] >> (15u64 - len).to_u32()
+            for k in lo..hi {
+                let sym = h.sorted[k].to_u64()
+                let rev = std.compress.deflate.reverse_bits(fwd, len).to_u64() & tmask
+                let entry: u32 = if kind == 0u8 {
+                    (sym.to_u32() << 8u32) | len.to_u32()
+                } else if kind == 1u8 {
+                    if sym < 256u64 {
+                        if len < min_lit { min_lit = len }
+                        if len + min_lit <= root_bits && sl_n < 256u64 {
+                            sl_rev[sl_n] = rev.to_u16(); sl_b[sl_n] = sym.to_u8(); sl_n += 1u64
+                        }
+                        (sym.to_u32() << 8u32) | 16u32 | len.to_u32()
+                    } else if sym == 256u64 {
+                        INF_TAG_EOB | len.to_u32()
+                    } else if sym <= 285u64 {
+                        let li = sym - 257u64
+                        let lbase = std.compress.deflate.LENGTH_BASE[li].to_u64()
+                        let lex = std.compress.deflate.LENGTH_EXTRA[li].to_u64()
+                        if sd.n > 0u64 && lbase + ((1u64 << lex) - 1u64) <= 32u64 && len + lex < root_bits && sm_n < 24u64 {
+                            sm_rev[sm_n] = rev.to_u16(); sm_lw[sm_n] = len.to_u8()
+                            sm_lex[sm_n] = lex.to_u8(); sm_base[sm_n] = lbase.to_u8(); sm_n += 1u64
+                        }
+                        INF_TAG_BASE | (lbase.to_u32() << 8u32) | (lex.to_u32() << 4u32) | len.to_u32()
+                    } else {
+                        INF_TAG_SLOW
+                    }
+                } else if sym <= 29u64 {
+                    INF_TAG_BASE | (std.compress.deflate.DIST_BASE[sym].to_u32() << 8u32)
+                        | (std.compress.deflate.DIST_EXTRA[sym].to_u32() << 4u32) | len.to_u32()
+                } else {
+                    INF_TAG_SLOW
+                }
+                tbl[rev] = entry
+                fwd += 1u32
+            }
+        }
+        sl_first[(len + 1u64) & 15u64] = sl_n.to_u16()
+        if kind == 1u8 && min_lit * 2u64 <= len { inf_fuse_lit_pairs(len, min_lit, tmask, sl_first, sl_rev, sl_b, mut tbl) }
+        if kind == 1u8 && sm_n > 0u64 { inf_fuse_match_dist(len, tmask, sm_n, sm_rev, sm_lw, sm_lex, sm_base, sd, mut tbl) }
+    }
+    true
+}
+
+/// Canonical 1..15-bit lookup; returns `len | (sym << 8)` or `0` if invalid.
+@cold
+@overflow(wrap)
+priv fn inf_huff_slow(h: InfHuff, word: u64) -> u64 {
+    let c = std.compress.deflate.reverse_bits(word.to_u32(), 15u64)
+    if c >= h.used[15] { return 0u64 }
+    let len: u64 = 15u64
+    while len > 1u64 && c < h.used[len - 1u64] { len -= 1u64 }
+    let rank = ((c - h.used[len - 1u64]) >> (15u64 - len).to_u32()).to_u64()
+    let sym = h.sorted[h.first[len].to_u64() + rank].to_u64()
+    len | (sym << 8u64)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn inf_copy_short(mut dst: [u8], pos: u64, dist: u64, len: u64) {
+    if dist == 1u64 {
+        let v = std.simd.u8x32.splat(dst[pos - 1u64])
+        let i: u64 = 0u64
+        while i < len { std.simd.u8x32.store(v, mut dst, pos + i); i += 32u64 }
+        return
+    }
+    let end = pos + len
+    let at = pos
+    if dist >= 8u64 {
+        while at < end {
+            let w = std.bytes.load_u64_le(dst, at - dist)
+            std.bytes.store_u64_le_slice(mut dst, at, w)
+            at += 8u64
+        }
+        return
+    }
+    for i in 0..8u64 { dst[pos + i] = dst[pos - dist + i] }
+    if len <= 8u64 { return }
+    let step = (8u64 / dist) * dist
+    let w = std.bytes.load_u64_le(dst, pos)
+    at = pos + step
+    while at < end {
+        std.bytes.store_u64_le_slice(mut dst, at, w)
+        at += step
+    }
+}
+
+@overflow(wrap)
+priv fn inf_copy_exact(mut dst: [u8], pos: u64, dist: u64, len: u64) {
+    for i in 0..len { dst[pos + i] = dst[pos - dist + i] }
+}
+
+/// Reads the dynamic Huffman code lengths into `lengths[0..hlit+hdist]`.
+@overflow(wrap)
+priv fn inf_read_dyn(
+    src: [u8], mut b: InfBits, mut lengths: [u8], mut cl_huff: InfHuff, mut cl_tbl: [u32],
+) -> Option<(u64, u64)> {
+    let hlit = inf_read_bits(src, mut b, 5u64)? + 257u64
+    let hdist = inf_read_bits(src, mut b, 5u64)? + 1u64
+    let hclen = inf_read_bits(src, mut b, 4u64)? + 4u64
+    let total = hlit + hdist
+    if hlit > 286u64 || hdist > 30u64 { return .None }
+    let cl_len = [0u8; 19]
+    for i in 0..hclen { cl_len[std.compress.deflate.CL_ORDER[i].to_u64()] = inf_read_bits(src, mut b, 3u64)?.to_u8() }
+    if !inf_huff_build(cl_len, 7u64, 0u8, false, inf_huff_empty(), 0u64, mut cl_huff, mut cl_tbl) { return .None }
+    let i: u64 = 0u64
+    while i < total {
+        if b.cnt < 15u64 { inf_refill(src, mut b) }
+        let e = cl_tbl[b.buf & 127u64].to_u64()
+        let w = e & 15u64
+        if e >= INF_TAG_BASE.to_u64() || w > b.cnt { return .None }
+        let sym = (e >> 8u64) & 31u64
+        b.buf >>= w; b.cnt -= w
+        if sym < 16u64 {
+            lengths[i] = sym.to_u8(); i += 1u64
+        } else {
+            let (val, run): (u8, u64) = if sym == 16u64 {
+                if i == 0u64 { return .None }
+                (lengths[i - 1u64], 3u64 + inf_read_bits(src, mut b, 2u64)?)
+            } else if sym == 17u64 {
+                (0u8, 3u64 + inf_read_bits(src, mut b, 3u64)?)
+            } else {
+                (0u8, 11u64 + inf_read_bits(src, mut b, 7u64)?)
+            }
+            if i + run > total { return .None }
+            for _ in 0..run { lengths[i] = val; i += 1u64 }
+        }
+    }
+    if lengths[256] == 0u8 { return .None }
+    .Some((hlit, total))
+}
+
+/// Fast loop: decodes fused lit/match entries and dist entries until EOB, long code, `stop_pos`,
+/// or input tail, carrying the next table lookup across refills and match copies.
+@inline(never)
+@overflow(wrap)
+priv fn inf_decode_fast(
+    src: [u8], mut bits: InfBits, lit_tbl: [u32], dist_tbl: [u32],
+    lit_mask: u64, dist_mask: u64, max_window: u64, stop_pos: u64, mut used: u64, mut dst: [u8],
+) -> u8 {
+    let dlen = dst.len()
+    if lit_mask >= lit_tbl.len() || dist_mask >= dist_tbl.len() || src.len() < 8u64 || dlen < 360u64
+        || dlen > (1u64 << 60u64) || src.len() > (1u64 << 60u64) { return 0u8 }
+    let in_safe = src.len() - 8u64
+    let safe_stop = std.num.min(stop_pos, dlen - 328u64)
+    let at = bits.at
+    let buf = bits.buf
+    let cnt = bits.cnt
+    let pos = used
+    if pos >= safe_stop || at > in_safe { return 0u8 }
+    if cnt < 12u64 {
+        buf |= std.bytes.load_u64_le(src, at) << (cnt & 63u64)
+        at += (63u64 ^ (cnt & 63u64)) >> 3u64
+        cnt |= 56u64
+    }
+    let e = lit_tbl[buf & lit_mask].to_u64()
+    while pos < safe_stop && at <= in_safe {
+        let word = buf | (std.bytes.load_u64_le(src, at) << (cnt & 63u64))
+        if cnt < 12u64 { e = lit_tbl[word & lit_mask].to_u64() }
+        at += (63u64 ^ (cnt & 63u64)) >> 3u64
+        cnt |= 56u64
+        if e < INF_TAG_BASE.to_u64() {
+            std.bytes.store_u16_le_slice(mut dst[0..dlen], pos, (e >> 8u64).to_u16())
+            pos += (e >> 4u64) & 3u64
+            let b1 = e & 15u64
+            let w1 = word >> b1
+            let e2 = lit_tbl[w1 & lit_mask].to_u64()
+            if e2 < INF_TAG_BASE.to_u64() {
+                std.bytes.store_u16_le_slice(mut dst[0..dlen], pos, (e2 >> 8u64).to_u16())
+                pos += (e2 >> 4u64) & 3u64
+                let b2 = e2 & 15u64
+                buf = w1 >> b2
+                cnt -= b1 + b2
+                e = lit_tbl[buf & lit_mask].to_u64()
+                continue
+            }
+            buf = w1; cnt -= b1; e = e2
+            if pos >= safe_stop { break }
+            if e < INF_TAG_FUSED.to_u64() && at <= in_safe {
+                buf |= std.bytes.load_u64_le(src, at) << (cnt & 63u64)
+                at += (63u64 ^ (cnt & 63u64)) >> 3u64
+                cnt |= 56u64
+            }
+        } else {
+            buf = word
+        }
+        if e >= INF_TAG_FUSED.to_u64() {
+            if e >= INF_TAG_EOB.to_u64() { break }
+            let before = e & 15u64
+            let dex = (e >> 4u64) & 15u64
+            let tot = before + dex
+            if tot > cnt { break }
+            let run = ((e >> 8u64) & 31u64) + 3u64
+            let dist = ((e >> 13u64) & 0x7fffu64) + ((buf >> before) & ((1u64 << dex) - 1u64))
+            if dist == 0u64 || dist > pos { used = pos; return 2u8 }
+            buf >>= tot; cnt -= tot
+            if dist >= 32u64 {
+                e = lit_tbl[buf & lit_mask].to_u64()
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, pos - dist), mut dst, pos)
+            } else {
+                inf_copy_short(mut dst[0..dlen], pos, dist, run)
+                e = lit_tbl[buf & lit_mask].to_u64()
+            }
+            pos += run
+            continue
+        }
+        let lb = e & 15u64
+        let lex = (e >> 4u64) & 15u64
+        let lt = lb + lex
+        let mlen = ((e >> 8u64) & 0xffffu64) + ((buf >> lb) & ((1u64 << lex) - 1u64))
+        let b2 = buf >> lt
+        let de = dist_tbl[b2 & dist_mask].to_u64()
+        if de < INF_TAG_BASE.to_u64() || de >= INF_TAG_FUSED.to_u64() { break }
+        let db = de & 15u64
+        let dex = (de >> 4u64) & 15u64
+        let tot = lt + db + dex
+        if tot > cnt { break }
+        let dist = ((de >> 8u64) & 0xffffu64) + ((b2 >> db) & ((1u64 << dex) - 1u64))
+        if dist == 0u64 || dist > pos || dist > max_window || mlen > 258u64 { used = pos; return 2u8 }
+        buf >>= tot; cnt -= tot
+        if dist >= 32u64 {
+            e = lit_tbl[buf & lit_mask].to_u64()
+            let end = pos + mlen
+            let d = pos
+            let s = pos - dist
+            while d < end && s < end {
+                std.simd.u8x32.store(std.simd.u8x32.load(dst, s), mut dst, d)
+                d += 32u64; s += 32u64
+            }
+        } else {
+            inf_copy_short(mut dst[0..dlen], pos, dist, mlen)
+            e = lit_tbl[buf & lit_mask].to_u64()
+        }
+        pos += mlen
+    }
+    bits = InfBits { at, buf, cnt }
+    used = pos
+    0u8
+}
+
+/// Careful canonical decoder for one symbol at block/chunk edges or > root_bits codes.
+/// Returns `-1` = EOB, `-2` = error, `0` = decoded one symbol, `1` = span full (flush needed).
+@cold
+@overflow(wrap)
+priv fn inf_decode_one(
+    src: [u8], mut b: InfBits, lit_h: InfHuff, dist_h: InfHuff,
+    eff_win: u64, span: u64, mut pos: u64, mut dst: [u8],
+) -> i64 {
+    let start = b
+    if b.cnt < 15u64 { inf_refill(src, mut b) }
+    let r = inf_huff_slow(lit_h, b.buf)
+    let w = r & 0xffu64
+    let sym = r >> 8u64
+    if r == 0u64 || w > b.cnt { return -2 }
+    if sym < 256u64 {
+        if pos >= span { b = start; return 1 }
+        b.buf >>= w; b.cnt -= w
+        dst[pos] = sym.to_u8(); pos += 1u64
+        return 0
+    }
+    if sym == 256u64 { b.buf >>= w; b.cnt -= w; return -1 }
+    if sym > 285u64 { return -2 }
+    b.buf >>= w; b.cnt -= w
+    let li = sym - 257u64
+    let .Some(lex) = inf_read_bits(src, mut b, std.compress.deflate.LENGTH_EXTRA[li].to_u64()) else { return -2 }
+    let mlen = std.compress.deflate.LENGTH_BASE[li].to_u64() + lex
+    if b.cnt < 15u64 { inf_refill(src, mut b) }
+    let dr = inf_huff_slow(dist_h, b.buf)
+    let dw = dr & 0xffu64
+    let dsym = dr >> 8u64
+    if dr == 0u64 || dw > b.cnt || dsym > 29u64 { return -2 }
+    b.buf >>= dw; b.cnt -= dw
+    let .Some(dex) = inf_read_bits(src, mut b, std.compress.deflate.DIST_EXTRA[dsym].to_u64()) else { return -2 }
+    let dist = std.compress.deflate.DIST_BASE[dsym].to_u64() + dex
+    if dist == 0u64 || dist > pos || dist > eff_win { return -2 }
+    if mlen > span - pos { b = start; return 1 }
+    inf_copy_exact(mut dst[0..span], pos, dist, mlen)
+    pos += mlen
+    0
+}
+
+priv struct RingState {
+    ring: Vec<u8>, pre: u64, ring_cap: u64, pos: u64, chunk_start: u64,
+    emitted: u64, expected: u64, adler: u32, chunk_idx: u64, chunk_need: u64,
+}
+
+priv trait ChunkSink {
+    fn alloc_ring(mut s: Self, cap: u64) -> Vec<u8>
+    fn emit(mut s: Self, k: u64, data_off: u64, len: u64, move ring: Vec<u8>) -> bool
+}
+
+/// Emits every completed chunk by swapping out the owned ring buffer, copying only <= 32 KiB
+/// LZ77 history + overflow into the next buffer.
+priv fn ring_flush<S: ChunkSink>(mut rs: RingState, chunk_sizes: [u64], mut sink: S) -> bool {
+    if rs.emitted + (rs.pos - rs.chunk_start) > rs.expected { return false }
+    while rs.chunk_idx < chunk_sizes.len() && rs.pos - rs.chunk_start >= rs.chunk_need {
+        let data_off = rs.chunk_start
+        let chunk_len = rs.chunk_need
+        let end = data_off + chunk_len
+        if chunk_len > 0u64 {
+            rs.adler = std.compress.deflate.adler32_from(rs.adler, rs.ring.view_of()[data_off..end])
+        }
+        let overflow = rs.pos - end
+        let emitted_after = rs.emitted + chunk_len
+        if rs.chunk_idx + 1u64 == chunk_sizes.len() {
+            if overflow > 0u64 { return false }
+            let old = std.mem.take(mut rs.ring)
+            if !sink.emit(rs.chunk_idx, data_off, chunk_len, move old) { return false }
+            rs.chunk_start = 0u64; rs.pos = 0u64; rs.emitted = emitted_after; rs.chunk_idx += 1u64; rs.chunk_need = 0u64
+            return true
+        }
+        let next_ring = sink.alloc_ring(rs.ring_cap)
+        if next_ring.len() < rs.ring_cap { return false }
+        let keep_hist = std.num.min(end, INF_WINDOW)
+        let new_start = rs.pre
+        if new_start + overflow > next_ring.len() { return false }
+        let _ = std.slice.copy_bytes(mut next_ring[new_start - keep_hist..new_start + overflow], rs.ring.view_of()[end - keep_hist..end + overflow])
+        let old = std.mem.replace(mut rs.ring, move next_ring)
+        if !sink.emit(rs.chunk_idx, data_off, chunk_len, move old) { return false }
+        rs.chunk_start = new_start; rs.pos = new_start + overflow
+        rs.emitted = emitted_after; rs.chunk_idx += 1u64; rs.chunk_need = chunk_sizes[rs.chunk_idx]
+    }
+    true
+}
+
+priv fn inf_stored_block<S: ChunkSink>(
+    body: [u8], chunk_sizes: [u64], mut bits: InfBits, mut rs: RingState, mut sink: S,
+) -> bool {
+    let at = inf_byte_pos(bits)
+    if body.len() < at || body.len() - at < 4u64 { return false }
+    let hdr = std.bytes.load_u32_le(body, at).to_u64()
+    let slen = hdr & 0xffffu64
+    if (slen ^ 0xffffu64) != (hdr >> 16u64) { return false }
+    let start = at + 4u64
+    if start > body.len() || slen > body.len() - start { return false }
+    if slen > rs.expected - (rs.emitted + (rs.pos - rs.chunk_start)) { return false }
+    let copied: u64 = 0u64
+    while copied < slen {
+        if rs.pos - rs.chunk_start >= rs.chunk_need && !ring_flush(mut rs, chunk_sizes, mut sink) { return false }
+        if rs.chunk_idx >= chunk_sizes.len() { return false }
+        let need = rs.chunk_need - (rs.pos - rs.chunk_start)
+        let take = std.num.min(slen - copied, std.num.min(need, rs.ring.len() - rs.pos))
+        if take == 0u64 { return false }
+        let seg = rs.ring.slice_mut(rs.pos, rs.pos + take)
+        let _ = seg.copy_from(body[start + copied..start + copied + take])
+        rs.pos += take; copied += take
+        if rs.pos - rs.chunk_start >= rs.chunk_need && !ring_flush(mut rs, chunk_sizes, mut sink) { return false }
+    }
+    bits = InfBits { at: start + slen, buf: 0u64, cnt: 0u64 }
+    true
+}
+
+priv fn inf_decode_huff_block<S: ChunkSink>(
+    body: [u8], max_window: u64, lit_h: InfHuff, dist_h: InfHuff,
+    lit_tbl: [u32], dist_tbl: [u32], lit_mask: u64, dist_mask: u64,
+    chunk_sizes: [u64], mut bits: InfBits, mut rs: RingState, mut sink: S,
+) -> bool {
+    loop {
+        let total_written = rs.emitted + (rs.pos - rs.chunk_start)
+        let rem_exp = rs.expected - total_written
+        let target = rs.chunk_start + rs.chunk_need
+        let hist_ok = rs.emitted == 0u64 || rs.emitted >= max_window
+        if hist_ok && body.len() >= 8u64 && bits.at <= body.len() - 8u64 && rs.pos < target && rem_exp > 258u64 {
+            let stop = std.num.min(target - 1u64, rs.pos + rem_exp - 258u64)
+            let dst = rs.ring.view_of_mut()
+            if inf_decode_fast(body, mut bits, lit_tbl, dist_tbl, lit_mask, dist_mask, max_window, stop, mut rs.pos, mut dst) == 2u8 {
+                return false
+            }
+            if rs.pos - rs.chunk_start >= rs.chunk_need {
+                if !ring_flush(mut rs, chunk_sizes, mut sink) { return false }
+                continue
+            }
+        }
+        let total_written = rs.emitted + (rs.pos - rs.chunk_start)
+        let rem_exp = rs.expected - total_written
+        let eff_win = std.num.min(total_written, max_window)
+        let span = std.num.min(rs.ring.len(), rs.pos + rem_exp)
+        let dst = rs.ring.view_of_mut()
+        let res = inf_decode_one(body, mut bits, lit_h, dist_h, eff_win, span, mut rs.pos, mut dst)
+        if res == -2 || res == 1 { return false }
+        if res == -1 { return true }
+        if rs.pos - rs.chunk_start >= rs.chunk_need && !ring_flush(mut rs, chunk_sizes, mut sink) { return false }
+    }
+}
+
+/// Streams RFC 1950 zlib stream `z` of exact byte length `expected`, delivering each chunk to `sink`.
+priv fn inflate_zlib_streaming<S: ChunkSink>(
+    z: [u8], expected: u64, max_blocks: u64, min_prefix: u64, chunk_sizes: [u64], mut sink: S,
+) -> bool {
+    if z.len() < 6u64 || chunk_sizes.is_empty() { return false }
+    let cmf = z[0].to_u32(); let flg = z[1].to_u32()
+    if (cmf & 15u32) != 8u32 || (cmf >> 4u32) > 7u32 || (cmf * 256u32 + flg) % 31u32 != 0u32 || (flg & 0x20u32) != 0u32 {
+        return false
+    }
+    let max_window = 1u64 << ((cmf >> 4u32) + 8u32).to_u64()
+    let body = z[2..z.len()]
+    let pre = std.num.max(INF_WINDOW, (min_prefix + 63u64) & ~63u64)
+    let max_chunk: u64 = 0u64
+    for c in chunk_sizes { if c > max_chunk { max_chunk = c } }
+    let ring_cap = pre + max_chunk + 512u64
+    let init_ring = sink.alloc_ring(ring_cap)
+    if init_ring.len() < ring_cap { return false }
+    let rs = RingState {
+        ring: move init_ring, pre, ring_cap, pos: 0u64, chunk_start: 0u64,
+        emitted: 0u64, expected, adler: 1u32, chunk_idx: 0u64, chunk_need: chunk_sizes[0],
+    }
+    let lit_h = inf_huff_empty(); let dist_h = inf_huff_empty(); let cl_h = inf_huff_empty()
+    let lit_tbl = [INF_TAG_SLOW; 4_096]; let dist_tbl = [INF_TAG_SLOW; 1_024]; let cl_tbl = [INF_TAG_SLOW; 128]
+    let lengths = [0u8; 320]
+    let fixed_dist = [5u8; 32]
+    let bits = InfBits { at: 0u64, buf: 0u64, cnt: 0u64 }
+    let blocks: u64 = 0u64
+
+    loop {
+        blocks += 1u64
+        if blocks > max_blocks { return false }
+        let .Some(head) = inf_read_bits(body, mut bits, 3u64) else { return false }
+        let bfinal = head & 1u64
+        let kind = head >> 1u64
+        if kind == 0u64 {
+            if !inf_stored_block(body, chunk_sizes, mut bits, mut rs, mut sink) { return false }
+        } else if kind == 1u64 || kind == 2u64 {
+            let lit_bits: u64 = 9u64
+            let dist_bits: u64 = 5u64
+            if kind == 1u64 {
+                let _ = inf_huff_build(fixed_dist, dist_bits, 2u8, true, inf_huff_empty(), max_window, mut dist_h, mut dist_tbl)
+                let _ = inf_huff_build(PNG_FIXED_LIT_LENS, lit_bits, 1u8, false, dist_h, max_window, mut lit_h, mut lit_tbl)
+            } else {
+                let .Some((hlit, total)) = inf_read_dyn(body, mut bits, mut lengths, mut cl_h, mut cl_tbl) else { return false }
+                let eob_len = lengths[256].to_u64()
+                dist_bits = std.num.min(if eob_len > 1u64 { eob_len - 1u64 } else { 0u64 }, INF_DIST_BITS)
+                lit_bits = std.num.min(std.num.max(dist_bits + 2u64, 9u64), INF_LIT_BITS)
+                if !inf_huff_build(lengths[hlit..total], dist_bits, 2u8, true, inf_huff_empty(), max_window, mut dist_h, mut dist_tbl) { return false }
+                if !inf_huff_build(lengths[0..hlit], lit_bits, 1u8, false, dist_h, max_window, mut lit_h, mut lit_tbl) { return false }
+            }
+            let lit_mask = (1u64 << lit_bits) - 1u64
+            let dist_mask = (1u64 << dist_bits) - 1u64
+            if !inf_decode_huff_block(body, max_window, lit_h, dist_h, lit_tbl, dist_tbl, lit_mask, dist_mask, chunk_sizes, mut bits, mut rs, mut sink) {
+                return false
+            }
+        } else {
+            return false
+        }
+        if bfinal != 0u64 {
+            if !ring_flush(mut rs, chunk_sizes, mut sink) { return false }
+            if rs.emitted != expected || rs.pos != rs.chunk_start || rs.chunk_idx != chunk_sizes.len() { return false }
+            let trailer = 2u64 + inf_byte_pos(bits)
+            if trailer + 4u64 > z.len() { return false }
+            return rs.adler == std.bytes.load_u32_be(z, trailer)
+        }
+    }
+    false
+}

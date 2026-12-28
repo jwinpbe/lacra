@@ -1,0 +1,199 @@
+/// Scoring a video frame by frame, with one frame per thread.
+namespace lacra
+
+/// Which frames to compare, and on how many threads; one per core by default.
+@derive(Copy)
+pub struct Plan { threads: Option<u64> = .None, skip: u64 = 0, step: u64 = 1, limit: Option<u64> = .None, verbose: bool = false }
+
+/// Nanoseconds for the progress line. The command provides them, because a library that asked for
+/// `std.sys.Clock` itself would make every project that fetches it grant `.Clock`.
+pub shareable service Timer {
+    fn now() -> u64
+}
+
+/// Both videos, read in step. Workers take turns pulling the next pair of frames.
+priv linear struct Reels {
+    a: Video,
+    b: Video,
+    plan: Plan,
+    /// Pairs handed out so far.
+    taken: u64,
+    ended: Ending,
+}
+
+priv enum Ending {
+    NotYet
+    Together
+    /// One video ran out before the other.
+    Apart
+    Broken { error: std.sys.IoError }
+}
+
+/// Reads the next pair to compare and returns its position, passing over the frames between.
+priv fn Reels.next(mut r: Reels, mut a: Frame, mut b: Frame) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+{
+    if !(r.ended is .NotYet) || r.taken >= (r.plan.limit ?? std.u64.MAX) { return .None }
+    let passed = if r.taken == 0 { r.plan.skip } else { r.plan.step - 1 }
+    for _ in 0..=passed {
+        let (more_a, more_b) = try { (r.a.next(mut a)?, r.b.next(mut b)?) } catch {
+            error => {
+                r.ended = .Broken { error }
+                return .None
+            }
+        }
+        if !more_a || !more_b {
+            r.ended = if more_a == more_b { .Together } else { .Apart }
+            return .None
+        }
+    }
+    r.taken += 1
+    .Some(r.taken - 1)
+}
+
+/// Scores as they come in, reported in frame order.
+priv struct Board {
+    /// By position; NaN until the score is in.
+    scores: Vec<f64>,
+    /// Scores before this one have been reported.
+    shown: u64,
+    done: u64,
+    total: f64,
+    /// Frames expected, when known.
+    expected: Option<u64>,
+    live: bool,
+    started: u64,
+    drawn: u64,
+    worst: Worst,
+}
+
+/// The worst pair of frames so far, kept to draw its heat.
+priv struct Worst { at: u64, score: f64, a: Frame, b: Frame }
+
+/// Takes the frames of `pair` if they are worse, and leaves it the old ones' memory. The earlier
+/// frame wins a tie, whichever thread was first.
+priv fn Worst.offer(mut w: Worst, at: u64, score: f64, mut pair: FramePair) {
+    if score < w.score || score == w.score && at < w.at {
+        w.at = at
+        w.score = score
+        std.mem.swap(mut w.a, mut pair.a)
+        std.mem.swap(mut w.b, mut pair.b)
+    }
+}
+
+priv fn Board.record(mut b: Board, at: u64, score: f64, plan: Plan) needs { std.sys.Stdio, Timer } {
+    while b.scores.len() <= at { b.scores.push(std.f64.NAN) }
+    b.scores[at] = score
+    b.done += 1
+    b.total += score
+    while plan.verbose && b.shown < b.scores.len() && !std.f64.is_nan(b.scores[b.shown]) {
+        let frame = plan.skip + b.shown * plan.step
+        for skipped in (if b.shown == 0 { 0 } else { frame + 1 - plan.step })..frame { say("Frame $skipped: skip") }
+        say("Frame $frame: ${std.text.fmt_f64_fixed(b.scores[b.shown], 8)}")
+        b.shown += 1
+    }
+    let now = Timer.now()
+    if b.live && now - b.drawn >= 100_000_000 {
+        b.drawn = now
+        b.draw(now)
+    }
+}
+
+/// Redraws the progress line on standard error.
+priv fn Board.draw(b: Board, now: u64) needs { std.sys.Stdio } {
+    let rate = b.done.to_f64() / (std.num.max(now - b.started, 1).to_f64() / 1.0e9)
+    let of = if b.expected is .Some(n) { "/$n" } else { "" }
+    let line = "\r\x1b[K${b.done}$of frames  ${std.text.fmt_f64_fixed(rate, 1)} fps  mean ${std.text.fmt_f64_fixed(b.total / b.done.to_f64(), 2)}"
+    let _ = try std.sys.Stdio.write_err_bytes(line)
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { let _ = try std.sys.Stdio.write_out("$line\n") }
+
+/// Compares two videos and returns the score of each compared frame, in order.
+pub fn score_videos(source: str, distorted: str, source_colour: ColourNames, distorted_colour: ColourNames, plan: Plan) -> Vec<f64>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, Timer, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch, UnknownColour }
+{
+    watch(source, distorted, source_colour, distorted_colour, plan, false)?.0
+}
+
+/// [[score_videos]], and where the copy went wrong in its worst frame, in the same single read.
+/// The heat's score is that frame's to the bit. `.None` when no frames were compared.
+pub fn heat_videos(source: str, distorted: str, source_colour: ColourNames, distorted_colour: ColourNames, plan: Plan) -> (Vec<f64>, Option<Heat>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, Timer, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch, UnknownColour }
+{
+    watch(source, distorted, source_colour, distorted_colour, plan, true)?
+}
+
+priv fn watch(source: str, distorted: str, source_colour: ColourNames, distorted_colour: ColourNames, plan: Plan, draw: bool) -> (Vec<f64>, Option<Heat>)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, Timer, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch, UnknownColour }
+{
+    let plan = Plan { step: std.num.max(plan.step, 1), ..plan }
+    let a = Video.open(source)?
+    let b = {
+        errdefer { let _ = Video.close(move a) }
+        Video.open(distorted)?
+    }
+    let shapes = (a.shape, b.shape)
+    let profiles = {
+        errdefer { let _ = Video.close(move a) }
+        errdefer { let _ = Video.close(move b) }
+        same_size((shapes.0.w, shapes.0.h), (shapes.1.w, shapes.1.h))?
+        if shapes.0.w < 8 || shapes.0.h < 8 { fail .TooSmall }
+        (YuvProfile.new(source_colour, a.tags, a.shape)?, YuvProfile.new(distorted_colour, b.tags, b.shape)?)
+    }
+    warn_if_mixed(source, profiles.0.tone.is_hdr(), distorted, profiles.1.tone.is_hdr())
+    let expected = expected_frames(a.frames, b.frames, plan)
+    let now = Timer.now()
+    let board = Mutex.new(Board {
+        scores: [], shown: 0, done: 0, total: 0.0, expected, live: std.sys.Stdio.is_tty(2) && !plan.verbose, started: now, drawn: now,
+        // Without a picture to draw, no frame is worse than this.
+        worst: Worst { at: 0, score: if draw { std.f64.INFINITY } else { -std.f64.INFINITY }, a: Frame.new(), b: Frame.new() },
+    })
+    let reels = Mutex.new(Reels { a: move a, b: move b, plan, taken: 0, ended: .NotYet })
+    std.tasks.parallel_for(std.num.max(plan.threads ?? cores(), 1)) { _ =>
+        score_frames(reels, board, FramePair { shapes, profiles: profiles.clone(), a: Frame.new(), b: Frame.new() }, plan)
+    }
+    let board = Mutex.into_inner(move board)
+    if board.live && board.done > 0 {
+        let _ = try std.sys.Stdio.write_err_bytes("\r\x1b[K")
+    }
+    let Reels { a, b, ended, .. } = Mutex.into_inner(move reels)
+    let cut = (a.cut, b.cut)
+    let whole = (Video.close(move a), Video.close(move b))
+    let apart = ended is .Apart
+    match move ended { .Broken { error } => fail error, _ => {} }
+    if !whole.0 { fail Unreadable { path: source.clone(), why: .Damaged } }
+    if !whole.1 { fail Unreadable { path: distorted.clone(), why: .Damaged } }
+    if cut.0 { std.sys.Stdio.eprintln("warning: $source stops partway through a frame; only whole frames were compared") }
+    if cut.1 { std.sys.Stdio.eprintln("warning: $distorted stops partway through a frame; only whole frames were compared") }
+    if apart { std.sys.Stdio.eprintln("warning: videos differ in length; only the overlapping frames were compared") }
+    let Board { scores, worst: Worst { score, a, b, .. }, .. } = board
+    // One worker cuts the frame into the blocks its score came from, so the last bits agree.
+    let heat: Option<Heat> = if draw && score < std.f64.INFINITY { .Some(heat_of(FramePair { shapes, profiles, a, b }, 1)) } else { .None }
+    (scores, heat)
+}
+
+/// One worker: takes pairs of frames until there are none left.
+priv fn score_frames(reels: Mutex<Reels>, board: Mutex<Board>, move pair: FramePair, plan: Plan)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, Timer }
+{
+    let ws = MetricWorkspace.new()
+    loop {
+        let .Some(at) = reels.with({ mut r => r.next(mut pair.a, mut pair.b) }) else { return }
+        let score = compare_serial(pair, [], mut ws)
+        board.with { mut b =>
+            b.record(at, score, plan)
+            b.worst.offer(at, score, mut pair)
+        }
+    }
+}
+
+/// How many pairs a plan compares when both lengths are known.
+priv fn expected_frames(a: Option<u64>, b: Option<u64>, plan: Plan) -> Option<u64> {
+    let frames = std.num.min(a?, b?)
+    let left = if frames > plan.skip { (frames - plan.skip - 1) / plan.step + 1 } else { 0 }
+    .Some(std.num.min(left, plan.limit ?? left))
+}

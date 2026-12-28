@@ -1,0 +1,322 @@
+/// Straight-line pipelined PNG decode-and-score for opaque image pairs.
+///
+/// Workers 0/1 inflate source/distorted into recycled band buffers, worker 2 unfilters source in
+/// order, worker 3 unfilters distorted and pairs strips onto `work`, and remaining workers score
+/// blocks from `work`. Workers 2/3 also pull single blocks from `work` whenever their input queue
+/// is empty, keeping all cores busy without mutexes, try-locks, or wake-up messages.
+namespace lacra
+
+priv const BAND_MIN_H: u64 = 128
+priv const BAND_MAX_H: u64 = 288
+priv const BAND_HALO: u64 = 16
+
+priv struct Band { y_base: u64, offset: u64, data: Vec<u8> }
+priv struct BandPair { a: Band, b: Band }
+priv struct RawChunk { k: u64, data_off: u64, need_halo: u64, raw_rows: u64, data: Vec<u8> }
+priv linear struct WorkItem { band: u64, col: u64, pair: std.sync.Shared<BandPair> }
+
+priv struct PipeSpec {
+    workers: u64, w: u64, h: u64, scales: u64, grid: Grid, n_bands: u64, band_h: u64,
+    layout_a: Layout, step_a: u64, stride_a: u64, expected_a: u64, prof_a: Profile,
+    layout_b: Layout, step_b: u64, stride_b: u64, expected_b: u64, prof_b: Profile,
+}
+
+priv struct BandRows {
+    w: u64, h: u64,
+    layout_a: Layout, stride_a: u64, tones_a: [Tone], mix_a: Option<Matrix>, y_a: u64, off_a: u64, data_a: [u8],
+    layout_b: Layout, stride_b: u64, tones_b: [Tone], mix_b: Option<Matrix>, y_b: u64, off_b: u64, data_b: [u8],
+}
+
+impl Rows for BandRows {
+    @inline fn width(s: BandRows) -> u64 { s.w }
+    @inline fn height(s: BandRows) -> u64 { s.h }
+    fn linear(s: BandRows, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+        if which == 0 {
+            linear_raw(s.data_a, s.off_a + 1, s.stride_a, s.layout_a, s.tones_a, s.mix_a, y - s.y_a, x, .None, mut r, mut g, mut b)
+        } else {
+            linear_raw(s.data_b, s.off_b + 1, s.stride_b, s.layout_b, s.tones_b, s.mix_b, y - s.y_b, x, .None, mut r, mut g, mut b)
+        }
+    }
+}
+
+@inline
+priv fn band_h_for(h: u64, max_stride: u64) -> u64 {
+    let by_rows = ((h / 7) + 19) & ~3u64
+    let by_bytes = (1_650_000 / std.num.max(max_stride, 1)) & ~3u64
+    std.num.clamp(std.num.min(by_rows, by_bytes), BAND_MIN_H, BAND_MAX_H)
+}
+
+@inline priv fn band_cut_row(k: u64, n_bands: u64, band_h: u64, h: u64) -> u64 {
+    if k + 1 == n_bands { h } else { std.num.min(h, (k + 1) * band_h + 2 * REACH) }
+}
+@inline priv fn band_y_base(k: u64, band_h: u64) -> u64 { if k == 0 { 0 } else { k * band_h - 2 * REACH } }
+@inline priv fn band_halo_rows(k: u64, n_bands: u64, band_h: u64, h: u64) -> u64 {
+    if k == 0 { 0 } else { band_cut_row(k - 1, n_bands, band_h, h) - band_y_base(k, band_h) }
+}
+@inline priv fn band_raw_rows(k: u64, n_bands: u64, band_h: u64, h: u64) -> u64 {
+    let prev = if k == 0 { 0 } else { band_cut_row(k - 1, n_bands, band_h, h) }
+    band_cut_row(k, n_bands, band_h, h) - prev
+}
+
+priv fn can_stream_side(w: u64, h: u64, layout: Layout, z: [u8]) -> bool {
+    if w < 8 || h < 2 * BAND_MIN_H || layout.has_alpha() || z.len() < 6 { return false }
+    let c = z[0].to_u32(); let f = z[1].to_u32()
+    (c & 15) == 8 && (c >> 4) <= 7 && (c * 256 + f) % 31 == 0 && (f & 0x20) == 0
+}
+
+priv fn fail_pipe(
+    side: u64, err_side: std.sync.Atomic<u64>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+) {
+    let _ = err_side.compare_exchange(0, side, .AcqRel, .Acquire)
+    free_a.close(); free_b.close()
+}
+
+priv struct PipeChunkSink {
+    n_bands: u64, band_h: u64, h: u64, allocs: u64, max_rings: u64,
+    raw_ch: view std.sync.Channel<RawChunk>, free_ch: view std.sync.Channel<Vec<u8>>,
+}
+
+impl ChunkSink for PipeChunkSink {
+    fn alloc_ring(mut s: PipeChunkSink, cap: u64) -> Vec<u8> {
+        match s.free_ch.try_recv() { .Ok(b) => if b.len() >= cap { return b }, .Err(_) => {} }
+        if s.allocs < s.max_rings { s.allocs += 1; return Vec.filled(cap, 0u8) }
+        match try s.free_ch.recv() { .Ok(b) => if b.len() >= cap { b } else { Vec.filled(cap, 0u8) }, .Err(_) => [] }
+    }
+    fn emit(mut s: PipeChunkSink, k: u64, data_off: u64, _len: u64, move ring: Vec<u8>) -> bool {
+        if s.free_ch.is_closed() { return false }
+        let need_halo = band_halo_rows(k, s.n_bands, s.band_h, s.h)
+        let raw_rows = band_raw_rows(k, s.n_bands, s.band_h, s.h)
+        s.raw_ch.send(RawChunk { k, data_off, need_halo, raw_rows, data: move ring }) is .Ok(_)
+    }
+}
+
+priv fn unfilter_chunk(
+    move chunk: RawChunk, n_bands: u64, band_h: u64, stride: u64, step: u64,
+    mut halo: [u8], mut halo_rows: u64,
+) -> Option<Band> {
+    let RawChunk { k, data_off, need_halo, raw_rows, data } = chunk
+    let total_rows = need_halo + raw_rows
+    let base_off = data_off - need_halo * stride
+    let end_off = data_off + raw_rows * stride
+    {
+        let ds = data.view_of_mut()
+        if need_halo > 0 {
+            let n = need_halo * stride
+            let src_off = (halo_rows - need_halo) * stride
+            let _ = std.slice.copy_bytes(mut ds[base_off..base_off + n], halo[src_off..src_off + n])
+        }
+        for r in 0..raw_rows { if ds[data_off + r * stride] > 4u8 { return .None } }
+        if raw_rows > 0 {
+            let band_slice = data.slice_mut(base_off, end_off)
+            unfilter_from(mut band_slice, stride, total_rows, step, need_halo)
+        }
+        let ds2 = data.view_of_mut()
+        let zero = std.simd.u8x32.splat(0u8)
+        let zi: u64 = 0
+        while zi + 32 <= SLACK { std.simd.u8x32.store(zero, mut ds2, end_off + zi); zi += 32 }
+        while zi < SLACK { ds2[end_off + zi] = 0u8; zi += 1 }
+        if k + 1 < n_bands {
+            let save_n = std.num.min(BAND_HALO, total_rows)
+            let n = save_n * stride
+            let _ = std.slice.copy_bytes(mut halo[0..n], ds2[end_off - n..end_off])
+            halo_rows = save_n
+        }
+    }
+    .Some(Band { y_base: band_y_base(k, band_h), offset: base_off, data: move data })
+}
+
+priv fn send_work(work: view std.sync.Channel<WorkItem>, move item: WorkItem) {
+    match work.send(move item) {
+        .Ok(_) => {}
+        .Err(.Full { item: WorkItem { band: _, col: _, pair } }) => pair.release()
+        .Err(.Closed { item: WorkItem { band: _, col: _, pair } }) => pair.release()
+    }
+}
+
+priv fn score_one_item(
+    spec: PipeSpec, move item: WorkItem, mut scratch: Scratch, mut done: Vec<(u64, Block)>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) {
+    let WorkItem { band, col, pair } = item
+    if err_side.load(.Acquire) == 0 {
+        let blk_idx = band * spec.grid.columns + col
+        let area = spec.grid.area(blk_idx)
+        let blk = std.sync.Shared.with(pair, { bp =>
+            let rows = BandRows {
+                w: spec.w, h: spec.h,
+                layout_a: spec.layout_a, stride_a: spec.stride_a, tones_a: spec.prof_a.tones.view_of(), mix_a: spec.prof_a.mix, y_a: bp.a.y_base, off_a: bp.a.offset, data_a: bp.a.data.view_of(),
+                layout_b: spec.layout_b, stride_b: spec.stride_b, tones_b: spec.prof_b.tones.view_of(), mix_b: spec.prof_b.mix, y_b: bp.b.y_base, off_b: bp.b.offset, data_b: bp.b.data.view_of(),
+            }
+            score_block_into(rows, [], area, 0, spec.scales, mut scratch, [])
+        })
+        done.push((blk_idx, move blk))
+    }
+    std.sync.Shared.release_with(move pair, { move bp =>
+        let BandPair { a, b } = bp
+        let _ = free_a.try_send(move a.data)
+        let _ = free_b.try_send(move b.data)
+    })
+}
+
+priv fn try_score_one(
+    spec: PipeSpec, work: view std.sync.Channel<WorkItem>, mut scratch: Scratch, mut done: Vec<(u64, Block)>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) -> bool {
+    match work.try_recv() {
+        .Ok(item) => { score_one_item(spec, move item, mut scratch, mut done, free_a, free_b, err_side); true }
+        .Err(_) => false
+    }
+}
+
+priv fn ring_cap_for(spec: PipeSpec, stride: u64) -> u64 {
+    if spec.workers <= 4 { spec.n_bands + 1 } else if spec.band_h * stride >= 1_400_000 { 4 } else { 8 }
+}
+
+/// Inflates one side's PNG into chunks of rows.
+priv fn stream_inflate(
+    spec: PipeSpec, z: [u8], expected: u64, stride: u64, chunks: [u64], side: u64,
+    raw_ch: view std.sync.Channel<RawChunk>, free_ch: view std.sync.Channel<Vec<u8>>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) {
+    let sink = PipeChunkSink { n_bands: spec.n_bands, band_h: spec.band_h, h: spec.h, allocs: 0, max_rings: ring_cap_for(spec, stride), raw_ch, free_ch }
+    if !inflate_zlib_streaming(z, expected, MAX_CHUNKS, BAND_HALO * stride, chunks, mut sink) { fail_pipe(side, err_side, free_a, free_b) }
+    raw_ch.close()
+}
+
+/// Turns the original's chunks into bands ready to pair, scoring blocks while it waits.
+priv fn stream_unfilter_a(
+    spec: PipeSpec, raw_a: view std.sync.Channel<RawChunk>, ready_a: view std.sync.Channel<Band>,
+    work: view std.sync.Channel<WorkItem>, mut scratch: Scratch, mut done: Vec<(u64, Block)>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) {
+    let halo: Vec<u8> = Vec.filled(BAND_HALO * spec.stride_a, 0u8)
+    let halo_rows: u64 = 0; let count: u64 = 0
+    loop {
+        if err_side.load(.Acquire) != 0 { break }
+        if !raw_a.is_closed() && raw_a.len() == 0 && try_score_one(spec, work, mut scratch, mut done, free_a, free_b, err_side) { continue }
+        let chunk = try { raw_a.recv()? } catch { std.sync.ChannelClosed => break }
+        match unfilter_chunk(move chunk, spec.n_bands, spec.band_h, spec.stride_a, spec.step_a, mut halo.view_of_mut(), mut halo_rows) {
+            .Some(band) => { let _ = ready_a.send(move band); count += 1 }
+            .None => { fail_pipe(1, err_side, free_a, free_b); break }
+        }
+    }
+    if count != spec.n_bands { fail_pipe(1, err_side, free_a, free_b) }
+    ready_a.close()
+}
+
+/// Pairs each band of the copy with the original's and queues the blocks to score.
+priv fn stream_pair_b(
+    spec: PipeSpec, raw_b: view std.sync.Channel<RawChunk>, ready_a: view std.sync.Channel<Band>,
+    work: view std.sync.Channel<WorkItem>, mut scratch: Scratch, mut done: Vec<(u64, Block)>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) {
+    let halo: Vec<u8> = Vec.filled(BAND_HALO * spec.stride_b, 0u8)
+    let halo_rows: u64 = 0; let paired: u64 = 0
+    let hold_b: Option<Band> = .None
+    loop {
+        if err_side.load(.Acquire) != 0 { break }
+        let got_b: Option<Band> = match std.mem.take(mut hold_b) {
+            .Some(b) => .Some(move b)
+            .None => {
+                if !raw_b.is_closed() && raw_b.len() == 0 && try_score_one(spec, work, mut scratch, mut done, free_a, free_b, err_side) { continue }
+                let chunk = try { raw_b.recv()? } catch { std.sync.ChannelClosed => break }
+                unfilter_chunk(move chunk, spec.n_bands, spec.band_h, spec.stride_b, spec.step_b, mut halo.view_of_mut(), mut halo_rows)
+            }
+        }
+        let .Some(bb) = move got_b else { fail_pipe(2, err_side, free_a, free_b); break }
+        if !ready_a.is_closed() && ready_a.len() == 0 && try_score_one(spec, work, mut scratch, mut done, free_a, free_b, err_side) {
+            hold_b = .Some(move bb); continue
+        }
+        let ba = try { ready_a.recv()? } catch { std.sync.ChannelClosed => { fail_pipe(1, err_side, free_a, free_b); break } }
+        let sh = std.sync.Shared.new(BandPair { a: move ba, b: move bb })
+        for c in 0..spec.grid.columns - 1 { send_work(work, WorkItem { band: paired, col: c, pair: sh.share() }) }
+        send_work(work, WorkItem { band: paired, col: spec.grid.columns - 1, pair: move sh })
+        paired += 1
+    }
+    if paired != spec.n_bands { fail_pipe(2, err_side, free_a, free_b) }
+    work.close()
+}
+
+/// One worker: the first four each start with a stage of the pipeline, then all score blocks.
+priv fn stream_worker_run(
+    wid: u64, spec: PipeSpec, z_a: [u8], chunks_a: [u64], z_b: [u8], chunks_b: [u64],
+    raw_a: view std.sync.Channel<RawChunk>, raw_b: view std.sync.Channel<RawChunk>,
+    ready_a: view std.sync.Channel<Band>, work: view std.sync.Channel<WorkItem>,
+    free_a: view std.sync.Channel<Vec<u8>>, free_b: view std.sync.Channel<Vec<u8>>,
+    err_side: std.sync.Atomic<u64>,
+) -> Vec<(u64, Block)> {
+    let scratch = Scratch.new()
+    let done: Vec<(u64, Block)> = []
+    match wid {
+        0 => stream_inflate(spec, z_a, spec.expected_a, spec.stride_a, chunks_a, 1, raw_a, free_a, free_a, free_b, err_side)
+        1 => stream_inflate(spec, z_b, spec.expected_b, spec.stride_b, chunks_b, 2, raw_b, free_b, free_a, free_b, err_side)
+        2 => stream_unfilter_a(spec, raw_a, ready_a, work, mut scratch, mut done, free_a, free_b, err_side)
+        3 => stream_pair_b(spec, raw_b, ready_a, work, mut scratch, mut done, free_a, free_b, err_side)
+        _ => {}
+    }
+    loop {
+        if err_side.load(.Acquire) != 0 { break }
+        let item = try { work.recv()? } catch { std.sync.ChannelClosed => break }
+        score_one_item(spec, move item, mut scratch, mut done, free_a, free_b, err_side)
+    }
+    done
+}
+
+/// How the full size is cut into blocks when a pair streams, a row of blocks to a band.
+priv fn stream_grid(w: u64, h: u64, stride_a: u64, stride_b: u64) -> Grid {
+    let grid = Grid.new(w, h, 1)
+    grid.step_y = band_h_for(h, std.num.max(stride_a, stride_b))
+    grid
+}
+
+/// Streams two parsed opaque PNGs through inflate -> unfilter -> scale 0+1 scoring, then finishes
+/// scales 2..5 on the Quarter grid. Returns `.Err(1)` / `.Err(2)` if side 1 / 2 is damaged.
+priv fn score_png_streaming(
+    w: u64, h: u64,
+    layout_a: Layout, z_a: [u8], prof_a: Profile,
+    layout_b: Layout, z_b: [u8], prof_b: Profile,
+    workers: u64,
+) -> Result<f64, u8> needs { std.tasks.Tasks } {
+    let step_a = layout_a.pixel_bytes(); let stride_a = w * step_a + 1; let expected_a = stride_a * h
+    if expected_a / 1032 > z_a.len() { return .Err(1) }
+    let step_b = layout_b.pixel_bytes(); let stride_b = w * step_b + 1; let expected_b = stride_b * h
+    if expected_b / 1032 > z_b.len() { return .Err(2) }
+
+    let grid = stream_grid(w, h, stride_a, stride_b)
+    let (band_h, columns) = (grid.step_y, grid.columns)
+    let n_bands = (h + band_h - 1) / band_h
+    let n_blocks = n_bands * columns
+    let scales = scales_for(w, h)
+    let spec = PipeSpec {
+        workers, w, h, scales, grid, n_bands, band_h,
+        layout_a, step_a, stride_a, expected_a, prof_a: prof_a.clone(),
+        layout_b, step_b, stride_b, expected_b, prof_b: prof_b.clone(),
+    }
+    let chunks_a: Vec<u64> = [band_raw_rows(k, n_bands, band_h, h) * stride_a for k in 0..n_bands]
+    let chunks_b: Vec<u64> = [band_raw_rows(k, n_bands, band_h, h) * stride_b for k in 0..n_bands]
+
+    let raw_a: std.sync.Channel<RawChunk> = std.sync.Channel.new(n_bands + 2)
+    let raw_b: std.sync.Channel<RawChunk> = std.sync.Channel.new(n_bands + 2)
+    let ready_a: std.sync.Channel<Band> = std.sync.Channel.new(n_bands + 2)
+    let free_a: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(n_bands + 2)
+    let free_b: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(n_bands + 2)
+    let work: std.sync.Channel<WorkItem> = std.sync.Channel.new(n_blocks + 2)
+    let err_side = std.sync.Atomic.new(0u64)
+
+    let parts = std.tasks.for_n_bounded(workers, workers) { wid =>
+        stream_worker_run(wid, spec, z_a, chunks_a, z_b, chunks_b, raw_a, raw_b, ready_a, work, free_a, free_b, err_side)
+    }
+    work.close_drain({ move item => let WorkItem { band: _, col: _, pair } = item; pair.release() })
+    raw_a.release(); raw_b.release(); ready_a.release(); free_a.release(); free_b.release()
+    let err = err_side.load(.Acquire)
+    if err != 0 { return .Err(err.to_u8()) }
+
+    let (quarter, error) = finish_scale(move parts, grid, 0, scales)
+    .Ok(finish_pyramid(move quarter, error, scales, workers))
+}

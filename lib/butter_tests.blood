@@ -1,0 +1,65 @@
+namespace lacra
+
+// The numbers are from libjxl's `butteraugli_main`. Built for SSE4 instead of AVX2, it is up to
+// 3.3e-7 away from itself here.
+test "distances match libjxl's at odd sizes, without a half size and across tiles" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, distance, norm3) in [(9u64, 23u64, 3.658462286f64, 2.612207105f64), (45, 38, 5.791876793, 3.637012173), (301, 130, 6.307985306, 3.877314100)] {
+            let a = [((i / 3 % w * 5 + i / (w * 3) * 3 + i % 3 * 40) & 255).to_u8() for i in 0..w * h * 3]
+            let b = [a[i] ^ (i % 5 * 4).to_u8() for i in 0..a.len()]
+            let butter = butter_pictures(Picture.new(a, w, h, .Rgb8)?, Picture.new(b, w, h, .Rgb8)?, 8)?
+            let single = butter_pictures(Picture.new(a, w, h, .Rgb8)?, Picture.new(b, w, h, .Rgb8)?, 1)?
+            assert butter.distance == single.distance
+            assert butter.norm3 == single.norm3
+            assert std.f64.abs(butter.distance / distance - 1.0) < 1.0e-6
+            assert std.f64.abs(butter.norm3 / norm3 - 1.0) < 1.0e-6
+            assert butter.map.len() == w * h
+            assert butter_pixels(a, a, w, h, .Rgb8)?.distance == 0.0
+        }
+    }
+}
+
+// The numbers are `butteraugli_main`'s, for the same samples in PNGs tagged with these `cICP` codes
+// and in a PFM.
+test "HDR, mixed and float distances match libjxl's" {
+    provide { std.tasks.PoolTasks } {
+        let (w, h) = (45u64, 38u64)
+        let a = [((i / 3 % w * 5 + i / (w * 3) * 3 + i % 3 * 40) & 255).to_u8() for i in 0..w * h * 3]
+        let b = [a[i] ^ (i % 5 * 4).to_u8() for i in 0..a.len()]
+        // 16 is PQ, 18 is HLG and 13 is sRGB.
+        for (from, to, distance, norm3) in [(16u8, 16u8, 22.945800781f64, 13.236363f64), (18, 18, 13.216313362, 7.357626), (16, 13, 164.434509277, 123.598593), (13, 16, 168.735458374, 140.697345)] {
+            let x = Picture.new(a, w, h, .Rgb8)?
+            let y = Picture.new(b, w, h, .Rgb8)?
+            x.profile = cicp_profile([if from == 13 { 1 } else { 9 }, from, 0, 1]) ?? Profile.uniform(.Linear)
+            y.profile = cicp_profile([if to == 13 { 1 } else { 9 }, to, 0, 1]) ?? Profile.uniform(.Linear)
+            let butter = butter_pictures(move x, move y, 8)?
+            assert std.f64.abs(butter.distance / distance - 1.0) < 1.0e-5
+            assert std.f64.abs(butter.norm3 / norm3 - 1.0) < 1.0e-5
+        }
+        // From -0.2 to 2.99.
+        let floats: Vec<Picture> = []
+        for bytes in [a, b] {
+            let raw: Vec<u8> = []
+            for v in bytes { raw.push_u32_le(((v.to_f32() - 16.0) / 80.0).to_bits()) }
+            let picture = Picture.new(raw, w, h, .Float)?
+            picture.profile = Profile.uniform(.Srgb)
+            floats.push(move picture)
+        }
+        let y = floats.pop() ?? fail Mismatch.Size
+        let x = floats.pop() ?? fail Mismatch.Size
+        assert std.f64.abs(butter_pictures(move x, move y, 8)?.distance / 11.409098625 - 1.0) < 1.0e-5
+    }
+}
+
+test "a hole shows even when one background hides it" {
+    provide { std.tasks.PoolTasks } {
+        // Close to the dark and the bright background.
+        for gray in [89u8, 243] {
+            let solid = [if i % 4 == 3 { 255u8 } else { gray } for i in 0..32 * 32 * 4u64]
+            let hole = [if i % 4 == 3 && i / 4 % 32 > 15 { 0u8 } else { solid[i] } for i in 0..solid.len()]
+            assert butter_pixels(solid, hole, 32, 32, .Rgba8)?.distance > 5.0
+        }
+        assert (try butter_pixels([], [], 7, 9, .Rgb8)) is .Err(.TooSmall)
+        assert (try butter_pixels([], [], 8, 9, .Rgb8)) is .Err(.Size)
+    }
+}

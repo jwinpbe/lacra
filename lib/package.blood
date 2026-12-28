@@ -1,0 +1,7 @@
+/// Eyes for Blood programs: how close a picture or video is to its original, and where it went wrong.
+/// SSIMULACRA 2, Butteraugli, heat maps, JPEG fitting and video scoring in pure Blood, no C and no FFI.
+Package {
+    name: "lacra"
+    version: "0.1.0"
+    deps: [Dep { name: "image", source: .Blood }]
+}

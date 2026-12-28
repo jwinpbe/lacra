@@ -1,0 +1,710 @@
+/// The filters behind [[butter_pixels]], one row at a time. The constants are libjxl's.
+namespace lacra
+
+/// A value no real one reaches, for pixels outside the picture that a minimum must skip.
+priv const FAR: f32 = 1.0e30
+
+/// Columns to work on, in whole vectors.
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+/// A symmetric blur, its weights rounded where libjxl rounds them.
+@derive(Copy)
+pub struct Kernel {
+    priv reach: u64,
+    /// The middle weight, then those further out.
+    priv raw: [f32; 17],
+    /// The same, adding up to 1.
+    priv tap: [f32; 17],
+}
+
+pub fn Kernel.new(sigma: f64) -> Kernel {
+    let sigma = sigma.to_f32().to_f64()
+    let k = Kernel { reach: (2.25 * sigma).to_u64(), raw: [0.0; 17], tap: [0.0; 17] }
+    let by = -1.0 / (2.0 * sigma * sigma)
+    for i in 0..=k.reach { k.raw[i] = std.f64.exp(by * i.to_f64() * i.to_f64()).to_f32() }
+    let share = k.share(k.reach, 2 * k.reach + 1)
+    for i in 0..=k.reach { k.tap[i] = k.raw[i] * share }
+    k
+}
+
+/// What pixel `b` takes from pixel `a`.
+priv fn Kernel.weight(k: Kernel, a: u64, b: u64) -> f32 {
+    let d = if a > b { a - b } else { b - a }
+    if d <= k.reach { k.raw[d] } else { 0.0 }
+}
+
+/// One over the weights around pixel `at` that fall inside the picture's `size`.
+priv fn Kernel.share(k: Kernel, at: u64, size: u64) -> f32 {
+    let sum: f32 = 0.0
+    for i in at - std.num.min(at, k.reach)..std.num.min(at + k.reach + 1, size) { sum += k.weight(i, at) }
+    1.0 / sum
+}
+
+/// Whether the kernel fits inside the picture around pixel `at`.
+@inline(always)
+pub fn Kernel.fits(k: Kernel, at: u64, size: u64) -> bool { at >= k.reach && at + k.reach < size }
+
+/// The blur of the pixels too close to one side of the picture for the whole kernel: `count` of them
+/// from `first` on, from the `reads` pixels after `start`. A read pixel has a weight for each.
+priv struct Side { first: u64, count: u64, start: u64, reads: u64, weights: Vec<f32>, shares: [f32; 16] }
+
+priv fn Side.new(k: Kernel, p: Plot, first: u64, count: u64) -> Side {
+    let start = if first > k.reach { first - k.reach } else { 0 }
+    let s = Side { first, count, start, reads: std.num.min(first + count + k.reach, p.real) - start, weights: [], shares: [0.0; 16] }
+    for x in 0..count { s.shares[x] = k.share(p.x + first + x, p.w) }
+    for i in 0..s.reads {
+        for x in 0..16 { s.weights.push(if x < count { k.weight(start + i, first + x) } else { 0.0 }) }
+    }
+    s
+}
+
+/// Adds from left to right, like libjxl. Weights of 0 change nothing.
+priv fn Side.across(s: Side, line: [f32], span: Span, mut to: [f32]) {
+    let sums = [0.0f32; 16]
+    let weights = s.weights[0..16 * s.reads]
+    let line = line[s.start..s.start + s.reads]
+    for i in 0..line.len() {
+        for x in 0..16 { sums[x] += line[i] * weights[16 * i + x] }
+    }
+    for x in s.first..s.first + s.count {
+        if x >= span.from && x < span.to { to[x] = sums[x - s.first] * s.shares[x - s.first] }
+    }
+}
+
+/// A kernel with the sides of the picture that are in a tile, and how many of its columns are `real`.
+pub struct Blur { priv kernel: Kernel, priv sides: Vec<Side>, priv real: u64 }
+
+pub fn Blur.reset(mut b: Blur, k: Kernel, p: Plot) {
+    b.kernel = k
+    b.real = p.real
+    b.sides = []
+    // Two pixels out, the mirrored edges stand in for the missing ones.
+    if k.reach > 2 {
+        let near = [x for x in 0..p.real if !k.fits(p.x + x, p.w)]
+        let from: u64 = 0
+        while from < near.len() {
+            let n: u64 = 1
+            while n < 16 && from + n < near.len() && near[from + n] == near[from] + n { n += 1 }
+            b.sides.push(Side.new(k, p, near[from], n))
+            from += n
+        }
+    }
+}
+
+/// Where the rows above and below start, nearest first.
+@derive(Copy)
+priv struct Ends { up: [u64; 16], down: [u64; 16] }
+
+/// The sum of the pixels `i` before and after the eight at `at`, in a stretch that starts `reach` early.
+@inline(always)
+@overflow(wrap)
+priv fn beside(row: [f32], at: u64, reach: u64, i: u64) -> simd<f32, 8> { load(row, at + reach - i) + load(row, at + reach + i) }
+
+/// Weighs the eight pixels at `at` by those beside them. For the widest kernel libjxl's rounding shows
+/// in the last digits: it keeps four sums, from the outermost pixels in, and adds those up.
+@inline(always)
+@overflow(wrap)
+priv fn weigh_beside(row: [f32], at: u64, k: Kernel, reach: u64) -> simd<f32, 8> {
+    let sum = load(row, at + reach) * splat(k.tap[0])
+    if reach < 16 {
+        for i in 1..=reach { sum = fma(beside(row, at, reach, i), splat(k.tap[i]), sum) }
+        return sum
+    }
+    for part in 0..4 {
+        let some = beside(row, at, reach, 16 - part) * splat(k.tap[16 - part])
+        for m in 1..4 { some = some + beside(row, at, reach, 16 - part - 4 * m) * splat(k.tap[16 - part - 4 * m]) }
+        sum = sum + some
+    }
+    sum
+}
+
+/// One bounds check a block leaves none for its pixels.
+@inline(always)
+@overflow(wrap)
+priv fn across_with(from: [f32], mid: u64, k: Kernel, reach: u64, mut to: [f32]) {
+    let at: u64 = 0
+    while at + 4 * LANES <= to.len() {
+        let row = from[mid + at - reach..mid + at + 4 * LANES + reach]
+        for v in 0..4 { store(weigh_beside(row, v * LANES, k, reach), mut to, at + v * LANES) }
+        at += 4 * LANES
+    }
+    while at + LANES <= to.len() {
+        store(weigh_beside(from[mid + at - reach..mid + at + LANES + reach], 0, k, reach), mut to, at)
+        at += LANES
+    }
+}
+
+/// Adds four pairs of rows from the `far`thest in, every fourth, weighted, to `to`.
+@inline(never)
+@overflow(wrap)
+priv fn add_part(from: [f32], ends: Ends, at: u64, k: Kernel, far: u64, mut to: [f32]) {
+    let n = to.len()
+    let up = [from[0..0]; 4]
+    let down = up
+    let tap = [splat(0.0); 4]
+    for m in 0..4 {
+        let i = far - 4 * m
+        up[m] = from[ends.up[i - 1] + at..ends.up[i - 1] + at + n]
+        down[m] = from[ends.down[i - 1] + at..ends.down[i - 1] + at + n]
+        tap[m] = splat(k.tap[i])
+    }
+    for v in 0..n / LANES {
+        let x = v * LANES
+        let some = (load(up[0], x) + load(down[0], x)) * tap[0]
+        for m in 1..4 { some = some + (load(up[m], x) + load(down[m], x)) * tap[m] }
+        store(load(to, x) + some, mut to, x)
+    }
+}
+
+/// Adds `count` pairs of rows from the `near`est out, weighted, to `to`.
+@inline(always)
+@overflow(wrap)
+priv fn add_with(from: [f32], ends: Ends, at: u64, k: Kernel, near: u64, count: u64, mut to: [f32]) {
+    let n = to.len()
+    let up = [from[0..0]; 4]
+    let down = up
+    let tap = [splat(0.0); 4]
+    for m in 0..count {
+        up[m] = from[ends.up[near + m - 1] + at..ends.up[near + m - 1] + at + n]
+        down[m] = from[ends.down[near + m - 1] + at..ends.down[near + m - 1] + at + n]
+        tap[m] = splat(k.tap[near + m])
+    }
+    for v in 0..n / LANES {
+        let x = v * LANES
+        let sum = load(to, x)
+        for m in 0..count { sum = fma(load(up[m], x) + load(down[m], x), tap[m], sum) }
+        store(sum, mut to, x)
+    }
+}
+
+@inline(never)
+priv fn add_two(from: [f32], ends: Ends, at: u64, k: Kernel, near: u64, mut to: [f32]) { add_with(from, ends, at, k, near, 2, mut to) }
+@inline(never)
+priv fn add_three(from: [f32], ends: Ends, at: u64, k: Kernel, near: u64, mut to: [f32]) { add_with(from, ends, at, k, near, 3, mut to) }
+@inline(never)
+priv fn add_four(from: [f32], ends: Ends, at: u64, k: Kernel, near: u64, mut to: [f32]) { add_with(from, ends, at, k, near, 4, mut to) }
+
+/// Blurs the pixels from `mid + at` on by the rows around them. `at` is added to `ends`, too. Adds
+/// like [[weigh_beside]].
+pub fn Kernel.blur(k: Kernel, from: [f32], mid: u64, ends: Ends, at: u64, mut to: [f32]) {
+    let centre = from[mid + at..mid + at + to.len()]
+    let tap = k.tap[0]
+    for x in 0..to.len() { to[x] = centre[x] * tap }
+    if k.reach == 16 {
+        for part in 0..4 { add_part(from, ends, at, k, 16 - part, mut to) }
+        return
+    }
+    let near: u64 = 1
+    while near <= k.reach {
+        match k.reach + 1 - near {
+            2 => add_two(from, ends, at, k, near, mut to)
+            3 => add_three(from, ends, at, k, near, mut to)
+            _ => add_four(from, ends, at, k, near, mut to)
+        }
+        near += 4
+    }
+}
+
+/// Blurs the row that starts at `mid` along itself. Each reach gets its own copy of the loop.
+pub fn Blur.across(b: Blur, from: [f32], mid: u64, span: Span, mut to: [f32]) {
+    let k = b.kernel
+    let at = mid + span.from
+    match k.reach {
+        2 => across_with(from, at, k, 2, mut to[span.from..span.to])
+        3 => across_with(from, at, k, 3, mut to[span.from..span.to])
+        6 => across_with(from, at, k, 6, mut to[span.from..span.to])
+        7 => across_with(from, at, k, 7, mut to[span.from..span.to])
+        _ => across_with(from, at, k, 16, mut to[span.from..span.to])
+    }
+    for side in b.sides { side.across(from[mid..], span, mut to) }
+    if span.to > b.real { wipe(mut to[b.real..span.to], 0.0) }
+}
+
+/// Blurs down the columns of row `at` of `size`, too close to the top or bottom for the whole kernel.
+/// `rows` starts with the topmost one in reach.
+pub fn Kernel.blur_side(k: Kernel, from: [f32], rows: [u64; 33], plane: u64, at: u64, size: u64, mut to: [f32]) {
+    let first = at - std.num.min(at, k.reach)
+    let share = splat(k.share(at, size))
+    for v in 0..to.len() / LANES {
+        let sum = splat(0.0)
+        for i in first..std.num.min(at + k.reach + 1, size) {
+            sum = sum + load(from, rows[i - first] + plane + v * LANES) * splat(k.weight(i, at))
+        }
+        store(sum * share, mut to, v * LANES)
+    }
+}
+
+/// How bright a display's white is, in nits.
+priv const NITS: f32 = 80.0
+/// What the three receptors report in the dark.
+priv const DARK_RED: f32 = 1.755_748_4
+priv const DARK_BLUE: f32 = 12.226_455
+
+@inline(always)
+priv fn absorb(r: simd<f32, 8>, g: simd<f32, 8>, b: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>, simd<f32, 8>) {
+    let r = r * splat(NITS)
+    let g = g * splat(NITS)
+    let b = b * splat(NITS)
+    (
+        fma(splat(0.299_565_5), r, fma(splat(0.633_730_9), g, fma(splat(0.077_705_617), b, splat(DARK_RED)))),
+        fma(splat(0.221_586_91), r, fma(splat(0.693_913_9), g, fma(splat(0.098_731_36), b, splat(DARK_RED)))),
+        fma(splat(0.02), r, fma(splat(0.02), g, fma(splat(0.204_801_29), b, splat(DARK_BLUE)))),
+    )
+}
+
+/// How strongly a receptor answers to light, over that light. `v` is at least [[DARK_RED]].
+@inline(always)
+@overflow(wrap)
+priv fn sensitivity(v: simd<f32, 8>) -> simd<f32, 8> {
+    // libjxl's FastLog2f: the exponent, plus a rational for a mantissa between 2/3 and 4/3.
+    let bits = std.simd.i32x8.from_array(bits_of(v + splat(9.971_064)))
+    let power = (bits - std.simd.i32x8.splat(0x3f2a_aaab)) >> std.simd.i32x8.splat(23)
+    let m = floats_of(std.simd.i32x8.to_array(bits - (power << std.simd.i32x8.splat(23)))) - splat(1.0)
+    let top = fma(fma(splat(0.742_458_73), m, splat(1.428_716_05)), m, splat(-1.850_383_3e-6))
+    let low = fma(fma(splat(0.174_093_43), m, splat(1.009_671_86)), m, splat(0.990_328_14))
+    let log = top / low + std.simd.i32x8.to_f32(power)
+    std.simd.f32x8.max(splat(1.0e-4), fma(splat(13.339_627), log, splat(-23.160_463)) / v)
+}
+
+/// Converts `width` pixels of linear light and their blurred surroundings to XYB. Planes are
+/// `stride` apart everywhere.
+@inline(never)
+@overflow(wrap)
+priv fn opsin_row(light: [f32], soft: [f32], stride: u64, width: u64, mut out: [f32]) {
+    let r = light[0..width]
+    let g = light[stride..stride + width]
+    let b = light[2 * stride..2 * stride + width]
+    let soft_r = soft[0..width]
+    let soft_g = soft[stride..stride + width]
+    let soft_b = soft[2 * stride..2 * stride + width]
+    let dark_red = splat(DARK_RED)
+    let dark_blue = splat(DARK_BLUE)
+    let at: u64 = 0
+    while at + LANES <= width {
+        let (l, m, s) = absorb(load(soft_r, at), load(soft_g, at), load(soft_b, at))
+        let to_l = sensitivity(std.simd.f32x8.max(dark_red, l))
+        let to_m = sensitivity(std.simd.f32x8.max(dark_red, m))
+        let to_s = sensitivity(std.simd.f32x8.max(dark_blue, s))
+        let (l, m, s) = absorb(load(r, at), load(g, at), load(b, at))
+        let l = std.simd.f32x8.max(dark_red, l * to_l)
+        let m = std.simd.f32x8.max(dark_red, m * to_m)
+        store(l - m, mut out, at)
+        store(l + m, mut out, stride + at)
+        store(std.simd.f32x8.max(dark_blue, s * to_s), mut out, 2 * stride + at)
+        at += LANES
+    }
+}
+
+@inline(always)
+priv fn square(v: simd<f32, 8>) -> simd<f32, 8> { v * v }
+
+/// Splits XYB into `soft`, its blur, and the rest, and sets `flat` to the blurs' weighted distance.
+@inline(never)
+@overflow(wrap)
+priv fn low_row(xyb: [f32], soft: [f32], stride: u64, span: Span, mut rest: [f32], mut flat: [f32]) {
+    let at = span.from
+    while at < span.to {
+        let low = [splat(0.0); 6]
+        for c in 0..3 {
+            let a = load(soft, c * stride + at)
+            let b = load(soft, (c + 3) * stride + at)
+            low[c] = a
+            low[c + 3] = b
+            store(load(xyb, c * stride + at) - a, mut rest, c * stride + at)
+            store(load(xyb, (c + 3) * stride + at) - b, mut rest, (c + 3) * stride + at)
+        }
+        let x = square(low[0] * splat(33.832_836) - low[3] * splat(33.832_836))
+        let y = square(low[1] * splat(14.458_268) - low[4] * splat(14.458_268))
+        let blue = splat(-0.362_267_05)
+        let b = square(fma(blue, low[1], low[2]) * splat(49.879_845) - fma(blue, low[4], low[5]) * splat(49.879_845))
+        store(fma(x, splat(29.235_38), fma(y, splat(0.844_626_97), b * splat(0.703_646_6))), mut flat, at)
+        at += LANES
+    }
+}
+
+/// Moves values towards zero by `by`, and those closer than that to zero.
+@inline(always)
+priv fn shrink(v: simd<f32, 8>, by: f32) -> simd<f32, 8> {
+    at_least_zero(v - splat(by)) - at_least_zero(-v - splat(by))
+}
+
+/// Moves values away from zero by `by`, and doubles those closer than that to zero. `clamp` would
+/// check its bounds for every vector.
+@inline(always)
+priv fn swell(v: simd<f32, 8>, by: f32) -> simd<f32, 8> {
+    v + std.simd.f32x8.max(std.simd.f32x8.min(v, splat(by)), splat(-by))
+}
+
+/// Flattens what lies beyond `top` on either side.
+@inline(always)
+priv fn soften(v: simd<f32, 8>, top: f32) -> simd<f32, 8> {
+    let inside = std.simd.f32x8.max(std.simd.f32x8.min(v, splat(top)), splat(-top))
+    fma(v - inside, splat(0.724_216_15), inside)
+}
+
+/// The weights of one difference: symmetric, for leaving the original's range, and the value around
+/// which contrast starts to hide damage.
+@derive(Copy)
+priv struct Seam { both: f32, outside: f32, norm: f32 }
+
+@inline(always)
+priv fn Seam.new(weight: f64, norm: f64, scale: f64) -> Seam {
+    let by = scale / 8.5 * norm
+    Seam { both: (by * std.f64.sqrt(0.5 * weight)).to_f32(), outside: (by * std.f64.sqrt(0.33 * weight)).to_f32(), norm: norm.to_f32() }
+}
+
+/// [[trace_full]] and [[trace_sparse]] add up different numbers of pixels, and need these to match.
+priv const FULL: f64 = 0.39905817637
+priv const SPARSE: f64 = 0.611612573796
+
+/// The weighted difference the line filters add up. A copy that loses the original's contrast,
+/// overshoots it or flips its sign counts extra.
+@inline(always)
+priv fn Seam.gap(s: Seam, a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    // Seen from the original's side of zero, where it is never negative.
+    let one = std.simd.f32x8.select(a < splat(0.0), splat(-1.0), splat(1.0))
+    let was = a * one
+    let now = b * one
+    let lost = at_least_zero(was * splat(0.55) - now) - at_least_zero(now - was * splat(1.05))
+    let hide = fma(was + std.simd.f32x8.abs(b), splat(0.5), splat(s.norm))
+    one * fma(was - now, splat(s.both), lost * splat(s.outside)) / hide
+}
+
+/// Splits what [[low_row]] left into `soft`, its blur, and the higher frequencies of X and Y.
+@inline(never)
+@overflow(wrap)
+priv fn middle_row(rest: [f32], soft: [f32], stride: u64, span: Span, mut high: [f32], mut slow: [f32], mut detail: [f32]) {
+    let bright = Seam.new(37.0819870399, 130262059.556, SPARSE)
+    let red = Seam.new(8246.75321353, 1009002.70582, SPARSE)
+    let at = span.from
+    while at < span.to {
+        let xs = [splat(0.0); 2]
+        let ys = [splat(0.0); 2]
+        for k in 0..2 {
+            let x = load(soft, 3 * k * stride + at)
+            let y = load(soft, (3 * k + 1) * stride + at)
+            let high_x = load(rest, 3 * k * stride + at) - x
+            let high_y = load(rest, (3 * k + 1) * stride + at) - y
+            // Busy brightness hides red and green.
+            let less = fma(splat(46.0) / fma(high_y, high_y, splat(46.0)), splat(0.346_979_44), splat(0.653_020_56))
+            store(high_x * less, mut high, 2 * k * stride + at)
+            store(high_y, mut high, (2 * k + 1) * stride + at)
+            xs[k] = shrink(x, 0.29)
+            ys[k] = swell(y, 0.1)
+        }
+        store(bright.gap(ys[0], ys[1]), mut slow, at)
+        store(red.gap(xs[0], xs[1]), mut slow, stride + at)
+        let x = square(xs[0] - xs[1])
+        let y = square(ys[0] - ys[1])
+        let b = square(load(soft, 2 * stride + at) - load(soft, 5 * stride + at))
+        store(fma(x, splat(2150.0), fma(y, splat(10.619_543), b * splat(16.217_604))), mut detail, at)
+        at += LANES
+    }
+}
+
+/// The squared extra error of a high frequency that shrank under 0.4 of the original or outgrew it.
+@inline(always)
+priv fn changed(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let was = std.simd.f32x8.abs(a)
+    let now = std.simd.f32x8.select(a < splat(0.0), -b, b)
+    fma(a - b, a - b, square(at_least_zero(std.simd.f32x8.max(was * splat(0.4) - now, now - was))))
+}
+
+priv const BUSY_SCALE: f32 = 6.194_240_8
+priv const BUSY_BIAS: f32 = 78.112_51
+priv const BUSY_ROOT: f32 = 8.838_128
+
+/// Splits X and Y once more into high frequencies and the finest detail, and measures how busy each
+/// picture is there.
+@inline(never)
+@overflow(wrap)
+priv fn high_row(high: [f32], soft: [f32], stride: u64, span: Span, mut fine: [f32], mut busy: [f32], mut detail: [f32]) {
+    let bright = Seam.new(1.10039032555, 71.7800275169, FULL)
+    let red = Seam.new(173.5, 5.0, FULL)
+    let high_bright = Seam.new(18.7237414387, 4498534.45232, SPARSE)
+    let high_red = Seam.new(6923.99476109, 8051.15833247, SPARSE)
+    let at = span.from
+    while at < span.to {
+        let hx = [splat(0.0); 2]
+        let hy = [splat(0.0); 2]
+        let ux = [splat(0.0); 2]
+        let uy = [splat(0.0); 2]
+        for k in 0..2 {
+            let x = load(soft, 2 * k * stride + at)
+            let y = soften(load(soft, (2 * k + 1) * stride + at), 28.469_181)
+            ux[k] = shrink(load(high, 2 * k * stride + at) - x, 0.04)
+            hx[k] = shrink(x, 1.5)
+            uy[k] = soften(load(high, (2 * k + 1) * stride + at) - y, 5.191_753) * splat(2.693_137_6)
+            hy[k] = swell(y * splat(2.155), 0.132)
+            let sum = fma(square((ux[k] + hx[k]) * splat(2.5)), splat(1.0), square((uy[k] + hy[k]) * splat(0.4)))
+            let value = std.simd.f32x8.sqrt(fma(std.simd.f32x8.sqrt(sum), splat(BUSY_SCALE), splat(BUSY_BIAS))) - splat(BUSY_ROOT)
+            store(value, mut busy, k * stride + at)
+        }
+        store(bright.gap(uy[0], uy[1]), mut fine, at)
+        store(red.gap(ux[0], ux[1]), mut fine, stride + at)
+        store(high_bright.gap(hy[0], hy[1]), mut fine, 2 * stride + at)
+        store(high_red.gap(hx[0], hx[1]), mut fine, 3 * stride + at)
+        let sum = fma(changed(hx[0], hx[1]), splat(320.0), changed(hy[0], hy[1]) * splat(1.206_525_62))
+        store(load(detail, at) + sum, mut detail, at)
+        at += LANES
+    }
+}
+
+/// Nine rows, each from four pixels before the first column to four past the last.
+@derive(Copy)
+priv struct Nine { a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], f: [f32], g: [f32], h: [f32], i: [f32] }
+
+pub fn Nine.of(from: [f32], rows: [u64; 9], at: u64, n: u64) -> Nine {
+    let end = at + n + 4
+    Nine {
+        a: from[rows[0] + at - 4..rows[0] + end],
+        b: from[rows[1] + at - 4..rows[1] + end],
+        c: from[rows[2] + at - 4..rows[2] + end],
+        d: from[rows[3] + at - 4..rows[3] + end],
+        e: from[rows[4] + at - 4..rows[4] + end],
+        f: from[rows[5] + at - 4..rows[5] + end],
+        g: from[rows[6] + at - 4..rows[6] + end],
+        h: from[rows[7] + at - 4..rows[7] + end],
+        i: from[rows[8] + at - 4..rows[8] + end],
+    }
+}
+
+/// Two pixels on opposite sides of the centre: `right` columns over in the row below, and as many
+/// the other way in the row above.
+@inline(always)
+@overflow(wrap)
+priv fn pair(below: [f32], above: [f32], x: u64, right: u64) -> simd<f32, 8> {
+    load(below, x + right) + load(above, x - right)
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn sq_add(s: simd<f32, 8>, acc: simd<f32, 8>) -> simd<f32, 8> { fma(s, s, acc) }
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_full_one(
+    a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], f: [f32], g: [f32], h: [f32], ii: [f32],
+    x: u64,
+) -> simd<f32, 8> {
+    let mid = load(e, x)
+    let across = pair(e, e, x, 1)
+    let down = pair(f, d, x, 0)
+    let fall = pair(f, d, x, 1)
+    let rise = pair(d, f, x, 1)
+    let steep = pair(g, c, x, 1)
+    let steep_back = pair(c, g, x, 1)
+    let flat = pair(f, d, x, 2)
+    let flat_back = pair(d, f, x, 2)
+
+    let once = square(mid + across + pair(e, e, x, 2) + pair(e, e, x, 3) + pair(e, e, x, 4))
+    once = sq_add(mid + down + pair(g, c, x, 0) + pair(h, b, x, 0) + pair(ii, a, x, 0), once)
+    once = sq_add(mid + fall + pair(g, c, x, 2) + pair(h, b, x, 3), once)
+    once = sq_add(mid + rise + pair(c, g, x, 2) + pair(b, h, x, 3), once)
+    once = sq_add(mid + fall + steep + pair(h, b, x, 2), once)
+    once = sq_add(mid + rise + steep_back + pair(b, h, x, 2), once)
+    once = sq_add(mid + fall + flat + pair(g, c, x, 3), once)
+    once = sq_add(mid + rise + flat_back + pair(c, g, x, 3), once)
+
+    let twice = square(mid + down + steep + pair(h, b, x, 1) + pair(ii, a, x, 1))
+    twice = sq_add(mid + down + steep_back + pair(b, h, x, 1) + pair(a, ii, x, 1), twice)
+    twice = sq_add(mid + across + flat + pair(f, d, x, 3) + pair(f, d, x, 4), twice)
+    twice = sq_add(mid + across + flat_back + pair(d, f, x, 3) + pair(d, f, x, 4), twice)
+    once + twice + twice
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_with(n: Nine, full: bool, mut out: [f32]) {
+    let at: u64 = 0
+    while at + 4 * LANES <= out.len() {
+        let a = n.a[at..at + 40]; let b = n.b[at..at + 40]; let c = n.c[at..at + 40]
+        let d = n.d[at..at + 40]; let e = n.e[at..at + 40]; let f = n.f[at..at + 40]
+        let g = n.g[at..at + 40]; let h = n.h[at..at + 40]; let ii = n.i[at..at + 40]
+        for v in 0..4u64 {
+            let off = v * LANES
+            let add = if full { trace_full_one(a, b, c, d, e, f, g, h, ii, off + 4) } else { trace_sparse_one(a, b, c, d, e, f, g, h, ii, off + 4) }
+            store(load(out, at + off) + add, mut out, at + off)
+        }
+        at += 4 * LANES
+    }
+    while at + LANES <= out.len() {
+        let a = n.a[at..at + 16]; let b = n.b[at..at + 16]; let c = n.c[at..at + 16]
+        let d = n.d[at..at + 16]; let e = n.e[at..at + 16]; let f = n.f[at..at + 16]
+        let g = n.g[at..at + 16]; let h = n.h[at..at + 16]; let ii = n.i[at..at + 16]
+        let add = if full { trace_full_one(a, b, c, d, e, f, g, h, ii, 4) } else { trace_sparse_one(a, b, c, d, e, f, g, h, ii, 4) }
+        store(load(out, at) + add, mut out, at)
+        at += LANES
+    }
+}
+
+/// Adds the squared sums along sixteen lines of nine pixels through each pixel. libjxl calls this
+/// its Malta filter. Every line is symmetric, and four of them come up twice.
+@inline(never)
+priv fn trace_full(n: Nine, mut out: [f32]) { trace_with(n, true, mut out) }
+
+@inline(always)
+@overflow(wrap)
+priv fn trace_sparse_one(
+    a: [f32], b: [f32], c: [f32], d: [f32], e: [f32], f: [f32], g: [f32], h: [f32], ii: [f32],
+    x: u64,
+) -> simd<f32, 8> {
+    let mid = load(e, x)
+    let sum = square(mid + pair(e, e, x, 2) + pair(e, e, x, 4))
+    sum = sq_add(mid + pair(g, c, x, 0) + pair(ii, a, x, 0), sum)
+    sum = sq_add(mid + pair(g, c, x, 2) + pair(h, b, x, 3), sum)
+    sum = sq_add(mid + pair(c, g, x, 2) + pair(b, h, x, 3), sum)
+
+    let steep = mid + pair(g, c, x, 1)
+    sum = sq_add(steep + pair(ii, a, x, 1), sum)
+    sum = sq_add(steep + pair(h, b, x, 2), sum)
+    sum = sq_add(steep + pair(ii, a, x, 2), sum)
+    let steep_back = mid + pair(c, g, x, 1)
+    sum = sq_add(steep_back + pair(a, ii, x, 1), sum)
+    sum = sq_add(steep_back + pair(b, h, x, 2), sum)
+    sum = sq_add(steep_back + pair(a, ii, x, 2), sum)
+    let flat = mid + pair(f, d, x, 2)
+    sum = sq_add(flat + pair(f, d, x, 4), sum)
+    sum = sq_add(flat + pair(g, c, x, 3), sum)
+    sum = sq_add(flat + pair(g, c, x, 4), sum)
+    let flat_back = mid + pair(d, f, x, 2)
+    sum = sq_add(flat_back + pair(d, f, x, 4), sum)
+    sum = sq_add(flat_back + pair(c, g, x, 3), sum)
+    sq_add(flat_back + pair(c, g, x, 4), sum)
+}
+
+/// [[trace_full]] for blurrier planes, with five pixels on each line.
+@inline(never)
+priv fn trace_sparse(n: Nine, mut out: [f32]) { trace_with(n, false, mut out) }
+
+/// The three smallest values so far, smallest first.
+@derive(Copy)
+priv struct Low { a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8> }
+
+@inline(always)
+priv fn Low.meet(l: Low, v: simd<f32, 8>) -> Low {
+    let left = std.simd.f32x8.max(l.a, v)
+    Low {
+        a: std.simd.f32x8.min(l.a, v),
+        b: std.simd.f32x8.min(l.b, left),
+        c: std.simd.f32x8.min(l.c, std.simd.f32x8.max(l.b, left)),
+    }
+}
+
+/// How much of an error is seen where the picture is `busy`.
+@inline(always)
+priv fn seen(busy: simd<f32, 8>, scale: f32, offset: f32, by: f32) -> simd<f32, 8> {
+    // 1 / (17.83 * 0.79079917404), libjxl's global scale.
+    square(splat(0.070_922_24) * (splat(1.0) + splat(by) / fma(splat(scale), busy, splat(offset))))
+}
+
+/// Turns the squared errors into distances. Damage shows best next to a smooth area, so each pixel
+/// counts as busy as the calmest ones three pixels around it. `at` finds the rows of `calm`.
+@inline(never)
+@overflow(wrap)
+priv fn finish_row(calm: [f32], at: [u64; 3], detail: [f32], flat: [f32], mut out: [f32]) {
+    let above = calm[at[0] - 3..at[0] + out.len() + 3]
+    let here = calm[at[1] - 3..at[1] + out.len() + 3]
+    let below = calm[at[2] - 3..at[2] + out.len() + 3]
+    let x: u64 = 0
+    while x < out.len() {
+        let v = load(here, x + 3)
+        let low = Low { a: v, b: v + v, c: v + v }
+        low = low.meet(load(here, x)).meet(load(here, x + 6))
+        low = low.meet(load(above, x)).meet(load(above, x + 3)).meet(load(above, x + 6))
+        low = low.meet(load(below, x)).meet(load(below, x + 3)).meet(load(below, x + 6))
+        let busy = fma(low.a, splat(0.45), fma(low.b, splat(0.3), low.c * splat(0.25)))
+        let sum = fma(load(flat, x), seen(busy, 3.874_494_2, 0.200_255_79, 0.505_054_5),
+            load(detail, x) * seen(busy, 0.451_936_93, 0.829_591_75, 2.548_594_5))
+        store(std.simd.f32x8.sqrt(sum), mut out, x)
+        x += LANES
+    }
+}
+
+/// [[halve]] in libjxl's order of adding.
+@overflow(wrap)
+priv fn halve_in_turn(above: [f32], below: [f32], mut out: [f32]) {
+    let n = out.len()
+    let top = above[0..2 * n]
+    let low = below[0..2 * n]
+    for x in 0..n { out[x] = ((top[2 * x] + top[2 * x + 1]) + low[2 * x] + low[2 * x + 1]) * 0.25 }
+}
+
+/// Mixes a row of the half-size map into a row of the full one.
+@overflow(wrap)
+priv fn mix_row_below(half: [f32], mut row: [f32]) {
+    let pairs = row.len() / 8
+    let x: u64 = 0
+    let w_full = splat(0.85)
+    let w_half = splat(0.5)
+    for p in 0..pairs {
+        let hx = p * 4
+        let h0 = half[hx]; let h1 = half[hx + 1]; let h2 = half[hx + 2]; let h3 = half[hx + 3]
+        let hv = std.simd.f32x8.from_array([h0, h0, h1, h1, h2, h2, h3, h3])
+        let rx = p * 8
+        store(fma(load(row, rx), w_full, hv * w_half), mut row, rx)
+        x = rx + 8
+    }
+    while x < row.len() {
+        row[x] = row[x] * 0.85 + half[x / 2] * 0.5
+        x += 1
+    }
+}
+
+/// The largest distance, and the sums of the third, sixth and twelfth powers.
+@derive(Copy)
+pub struct Peak { priv top: f32, priv cubes: f64, priv sixths: f64, priv twelfths: f64 }
+
+priv const NO_PEAK: Peak = Peak { top: 0.0, cubes: 0.0, sixths: 0.0, twelfths: 0.0 }
+
+@overflow(wrap)
+pub fn Peak.of(row: [f32]) -> Peak {
+    let peak = NO_PEAK
+    let cubes = std.simd.f64x4.splat(0.0)
+    let sixths = cubes
+    let twelfths = cubes
+    let top_v = splat(0.0)
+    let at: u64 = 0
+    while at + 8 <= row.len() {
+        let vf = load(row, at)
+        top_v = std.simd.f32x8.max(top_v, vf)
+        let a = vf.to_array()
+        let v0 = std.simd.f64x4.from_array([a[0].to_f64(), a[1].to_f64(), a[2].to_f64(), a[3].to_f64()])
+        let c0 = v0 * v0 * v0; let s0 = c0 * c0
+        let v1 = std.simd.f64x4.from_array([a[4].to_f64(), a[5].to_f64(), a[6].to_f64(), a[7].to_f64()])
+        let c1 = v1 * v1 * v1; let s1 = c1 * c1
+        cubes = (cubes + c0) + c1
+        sixths = (sixths + s0) + s1
+        twelfths = (twelfths + s0 * s0) + s1 * s1
+        at += 8
+    }
+    peak.top = std.simd.f32x8.reduce_max(top_v)
+    peak.cubes = std.simd.f64x4.reduce_add(cubes)
+    peak.sixths = std.simd.f64x4.reduce_add(sixths)
+    peak.twelfths = std.simd.f64x4.reduce_add(twelfths)
+    while at < row.len() {
+        let vf = row[at]
+        peak.top = std.f32.max(peak.top, vf)
+        let v = vf.to_f64()
+        let cube = v * v * v
+        peak.cubes += cube
+        peak.sixths += cube * cube
+        peak.twelfths += cube * cube * cube * cube
+        at += 1
+    }
+    if std.f64.is_nan(peak.cubes) { peak.top = std.f32.NAN }
+    peak
+}
+
+pub fn Peak.add(mut p: Peak, other: Peak) {
+    p.top = if std.f32.is_nan(p.top) || std.f32.is_nan(other.top) { std.f32.NAN } else { std.f32.max(p.top, other.top) }
+    p.cubes += other.cubes
+    p.sixths += other.sixths
+    p.twelfths += other.twelfths
+}
+
+pub fn Peak.norm3(p: Peak, pixels: u64) -> f64 {
+    let n = pixels.to_f64()
+    (std.f64.pow(p.cubes / n, 1.0 / 3.0) + std.f64.pow(p.sixths / n, 1.0 / 6.0) + std.f64.pow(p.twelfths / n, 1.0 / 12.0)) / 3.0
+}

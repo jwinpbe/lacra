@@ -1,0 +1,379 @@
+/// Where a score comes from. Every pixel gets its share of the error, so the shares of a whole
+/// picture add up to the error its score is made of.
+///
+/// The scorer runs once to learn the norms. A second walk over the same blocks turns each pixel's
+/// six errors into shares, while its blurred rows are still in the window. Coarser scales then
+/// spread their shares over the pixels they stand for.
+namespace lacra
+
+/// Weights that turn one channel's errors at one scale into shares: three for `d`, three for `d^4`.
+@derive(Copy)
+priv struct Shares { by: [f32; 6] }
+
+priv const NO_SHARES: Shares = Shares { by: [0.0; 6] }
+
+/// A 4-norm is split in proportion to `d^4`, a mean in proportion to `d`.
+priv fn Shares.of(n: Norms, pixels: u64, channel: u64, scale: u64, scales: u64) -> Shares {
+    let w = weights_at(channel, scale, scales)
+    let per_pixel = 1.0 / pixels.to_f64()
+    let s = NO_SHARES
+    for i in 0..3 {
+        s.by[i] = (WEIGHTS[w + i] * per_pixel).to_f32()
+        let sum = n.sums[3 + i]
+        if sum > 0.0 { s.by[3 + i] = (WEIGHTS[w + 3 + i] * std.f64.sqrt(std.f64.sqrt(sum * per_pixel)) / sum).to_f32() }
+    }
+    s
+}
+
+/// What a stage paints: shares for X, Y and B, and the block's rows, `stride` floats apart.
+priv struct Ink { on: bool, shares: [Shares; 3], out: Vec<f32>, stride: u64 }
+
+pub fn Ink.none() -> Ink { Ink { on: false, shares: [NO_SHARES; 3], out: [], stride: 0 } }
+
+priv fn Ink.new(shares: [Shares; 3], w: u64, h: u64) -> Ink {
+    let stride = whole(w)
+    Ink { on: true, shares, out: Vec.filled(stride * h, 0.0), stride }
+}
+
+/// Adds one row's shares to `out`, whole vectors at a time.
+@inline(always)
+priv fn paint_with(r: Reach, s: Shares, ssim: bool, edge: bool, mut out: [f32]) {
+    let n = out.len() / LANES
+    let a = r.a[1..1 + n]
+    let b = r.b[1..1 + n]
+    let t = r.blurred.cut(n * if ssim { 4 } else { 2 })
+    for i in 0..n {
+        let at = i * if ssim { 4 } else { 2 }
+        let ma = down(t, at)
+        let mb = down(t, at + 1)
+        let sum = load(out, i * LANES)
+        if ssim {
+            let d = ssim_error(ma, mb, down(t, at + 2), down(t, at + 3))
+            let q = d * d
+            sum = fma(d, splat(s.by[0]), fma(q * q, splat(s.by[3]), sum))
+        }
+        if edge {
+            let change = edge_change(a[i], b[i], ma, mb)
+            let ring = at_least_zero(change)
+            let blur = ring - change
+            let rq = ring * ring
+            let bq = blur * blur
+            sum = fma(ring, splat(s.by[1]), fma(rq * rq, splat(s.by[4]), sum))
+            sum = fma(blur, splat(s.by[2]), fma(bq * bq, splat(s.by[5]), sum))
+        }
+        store(sum, mut out, i * LANES)
+    }
+}
+
+@inline(never)
+priv fn paint_both(r: Reach, s: Shares, mut out: [f32]) { paint_with(r, s, true, true, mut out) }
+@inline(never)
+priv fn paint_edge(r: Reach, s: Shares, mut out: [f32]) { paint_with(r, s, false, true, mut out) }
+@inline(never)
+priv fn paint_ssim(r: Reach, s: Shares, mut out: [f32]) { paint_with(r, s, true, false, mut out) }
+
+pub fn Channel.paint(c: Channel, mid: u64, s: Shares, mut out: [f32]) {
+    if !c.need.ssim && !c.need.edge { return }
+    let r = Reach { a: c.a.row(mid), b: c.b.row(mid), blurred: c.blurred.taps(mid) }
+    match (c.need.ssim, c.need.edge) {
+        (true, true) => paint_both(r, s, mut out)
+        (false, true) => paint_edge(r, s, mut out)
+        (true, false) => paint_ssim(r, s, mut out)
+        (false, false) => {}
+    }
+}
+
+/// SSIMULACRA 2 score and per-pixel error shares.
+pub struct Heat {
+    w: u64,
+    h: u64,
+    /// The same score [[score_pixels]] gives.
+    score: f64,
+    /// Every pixel's share of the error behind the score, row by row.
+    share: Vec<f32>,
+    /// The original's brightness, to draw the heat over.
+    gray: Vec<u8>,
+}
+
+priv struct Painted { fine: Ink, coarse: Ink }
+
+/// Splits each share of the half-size row among the pixels it stands for. `part` is what one row
+/// takes; an odd last column has nobody to split with.
+@overflow(wrap)
+priv fn add_below(under: [f32], part: f32, mut row: [f32]) {
+    let half = part * 0.5
+    for x in 0..row.len() / 2 {
+        let v = under[x] * half
+        row[2 * x] += v
+        row[2 * x + 1] += v
+    }
+    if row.len() % 2 == 1 { row[row.len() - 1] += under[row.len() / 2] * part }
+}
+
+/// One scale's shares, whole rows of `w`.
+priv struct Layer { w: u64, h: u64, share: Vec<f32> }
+
+/// Joins one scale's blocks into rows and adds what the scale below passes up.
+priv fn lay(g: Grid, blocks: [Painted], fine: bool, below: Layer) -> Layer needs { std.tasks.Tasks } {
+    let by: u64 = if fine { 1 } else { 2 }
+    let w = (g.w + by - 1) / by
+    let h = (g.h + by - 1) / by
+    let step_x = g.step_x / by
+    let step_y = g.step_y / by
+    let share = Vec.filled(w * h, 0.0f32)
+    std.tasks.par_for_chunks_mut<f32>(mut share.view_of_mut(), w * step_y, { band, mut chunk =>
+        for row in 0..chunk.len() / w {
+            let from = row * w
+            for column in 0..g.columns {
+                let i = band * g.columns + column
+                let x = column * step_x
+                let n = if column + 1 == g.columns { w - x } else { step_x }
+                // Naming a block would copy it, every row over.
+                if fine {
+                    let at = row * blocks[i].fine.stride
+                    copy(blocks[i].fine.out[at..at + n], mut chunk[from + x..from + x + n])
+                } else {
+                    let at = row * blocks[i].coarse.stride
+                    copy(blocks[i].coarse.out[at..at + n], mut chunk[from + x..from + x + n])
+                }
+            }
+            if below.w > 0 {
+                let y = band * step_y + row
+                let part: f32 = if y + 1 == h && h % 2 == 1 { 1.0 } else { 0.5 }
+                add_below(below.share[y / 2 * below.w..(y / 2 + 1) * below.w], part, mut chunk[from..from + w])
+            }
+        }
+    })
+    Layer { w, h, share }
+}
+
+/// Scores `rows` and finds every pixel's share of the error.
+priv fn heat_of<R: Rows + std.Shareable>(rows: R, workers: u64) -> Heat needs { std.tasks.Tasks } {
+    let scales = scales_for(rows.width(), rows.height())
+    let (first, quarter, error) = heat_scale(rows, 0, scales, workers)
+    let painted: Vec<(Grid, Vec<Painted>)> = [move first]
+    for i in 1..(scales + 1) / 2 {
+        let (next, below, more) = heat_scale(quarter, 2 * i, scales, workers)
+        painted.push(move next)
+        quarter = below
+        error += more
+    }
+    let sum = Layer { w: 0, h: 0, share: [] }
+    for back in 1..=painted.len() {
+        let i = painted.len() - back
+        if 2 * i + 1 < scales { sum = lay(painted[i].0, painted[i].1, false, sum) }
+        sum = lay(painted[i].0, painted[i].1, true, sum)
+    }
+    Heat { w: sum.w, h: sum.h, score: score_of(error), share: sum.share, gray: gray_of(rows) }
+}
+
+/// The original's luminance, encoded with a square root.
+@overflow(wrap)
+priv fn gray_of<R: Rows + std.Shareable>(rows: R) -> Vec<u8> needs { std.tasks.Tasks } {
+    let w = rows.width()
+    let out = Vec.filled(w * rows.height(), 0u8)
+    let strip: u64 = 64
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), w * strip, { band, mut chunk =>
+        let n = whole(w)
+        let line = Planes.new(n)
+        let wr = splat(0.2126)
+        let wg = splat(0.7152)
+        let wb = splat(0.0722)
+        let scale = splat(255.0)
+        for row in 0..chunk.len() / w {
+            rows.linear(0, band * strip + row, 0, mut line.r[0..n], mut line.g[0..n], mut line.b[0..n])
+            let lr = line.r[0..n]
+            let lg = line.g[0..n]
+            let lb = line.b[0..n]
+            let dst = row * w
+            let x: u64 = 0
+            while x + LANES <= w {
+                let light = (load(lr, x) * wr + load(lg, x) * wg) + load(lb, x) * wb
+                let a = (std.simd.f32x8.sqrt(std.simd.f32x8.clamp(light, 0.0, 1.0)) * scale).to_array()
+                let packed: u64 = a[0].to_u8().to_u64()
+                    | (a[1].to_u8().to_u64() << 8)
+                    | (a[2].to_u8().to_u64() << 16)
+                    | (a[3].to_u8().to_u64() << 24)
+                    | (a[4].to_u8().to_u64() << 32)
+                    | (a[5].to_u8().to_u64() << 40)
+                    | (a[6].to_u8().to_u64() << 48)
+                    | (a[7].to_u8().to_u64() << 56)
+                std.bytes.store_u64_le_slice(mut chunk, dst + x, packed)
+                x += LANES
+            }
+            while x < w {
+                let light = lr[x] * 0.2126 + lg[x] * 0.7152 + lb[x] * 0.0722
+                chunk[dst + x] = (std.f32.sqrt(std.f32.clamp(light, 0.0, 1.0)) * 255.0).to_u8()
+                x += 1
+            }
+        }
+    })
+    out
+}
+
+/// Scores two scales, then paints them from the same rows.
+priv fn heat_scale<R: Rows + std.Shareable>(rows: R, scale: u64, scales: u64, workers: u64) -> ((Grid, Vec<Painted>), Quarter, f64) needs { std.tasks.Tasks } {
+    let w = rows.width()
+    let h = rows.height()
+    let (quarter, error) = score_scale(rows, scale, scales, workers)
+    let grid = quarter.grid
+    let fine = [NO_SHARES; 3]
+    let coarse = [NO_SHARES; 3]
+    for c in 0..CHANNELS {
+        let a = NO_ERROR
+        let b = NO_ERROR
+        for k in quarter.blocks { a.add(k.fine[c]); b.add(k.coarse[c]) }
+        fine[c] = Shares.of(a, w * h, c, scale, scales)
+        if scale + 1 < scales { coarse[c] = Shares.of(b, (w + 1) / 2 * ((h + 1) / 2), c, scale + 1, scales) }
+    }
+    let has_coarse = scale + 1 < scales
+    let painted = std.tasks.for_n_bounded(grid.blocks(), workers) { i =>
+        let area = grid.area(i)
+        let scratch = Scratch.new()
+        scratch.fine.ink = Ink.new(fine, area.w, area.h)
+        if has_coarse {
+            let half = half_of(area)
+            scratch.coarse.ink = Ink.new(coarse, half.w, half.h)
+        }
+        let _ = score_block_into(rows, [], area, scale, scales, mut scratch, [])
+        Painted { fine: std.mem.replace(mut scratch.fine.ink, Ink.none()), coarse: std.mem.replace(mut scratch.coarse.ink, Ink.none()) }
+    }
+    ((grid, painted), quarter, error)
+}
+
+/// Scores two pictures already in memory and finds where the copy went wrong. Takes what
+/// [[score_pixels]] takes, and about twice as long.
+pub fn heat_pixels(original: [u8], distorted: [u8], w: u64, h: u64, layout: Layout) -> Heat
+    needs { std.tasks.Tasks }
+    fails { Mismatch }
+{
+    if w < 8 || h < 8 { fail .TooSmall }
+    heat_pictures(Picture.new(original, w, h, layout)?, Picture.new(distorted, w, h, layout)?, std.tasks.Tasks.width())?
+}
+
+/// Opens, orients and decodes a picture pair for [[heat_files]] and [[butter_files]].
+priv fn open_pair(original: str, distorted: str, managed: bool) -> (Picture, Picture, Option<u8>, u64)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable }
+{
+    let workers = cores()
+    let (pre_a, pre_b) = all { prep_picture(original, managed, 0)?, prep_picture(distorted, managed, 0)? }
+    let (pre_a, pre_b, shared_turn) = orient_pair(original, move pre_a, distorted, move pre_b)?
+    let (a, b) = (finish_prepped(original, move pre_a)?, finish_prepped(distorted, move pre_b)?)
+    warn_if_mixed(original, Profile.is_hdr(a.profile), distorted, Profile.is_hdr(b.profile))
+    (move a, move b, shared_turn, workers)
+}
+
+/// Scores two picture files and finds where the copy went wrong. Reads what [[score_files]] reads.
+pub fn heat_files(original: str, distorted: str, managed: bool = true) -> Heat
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch }
+{
+    let (a, b, shared_turn, workers) = open_pair(original, distorted, managed)?
+    let heat = heat_pictures(move a, move b, workers)?
+    if shared_turn is .Some(turn) { turn_maps(mut heat.share, mut heat.gray, mut heat.w, mut heat.h, turn) }
+    heat
+}
+
+/// Transparent pictures are blended onto the gray that scores worse.
+priv fn heat_pictures(move a: Picture, move b: Picture, workers: u64) -> Heat needs { std.tasks.Tasks } fails { Mismatch } {
+    same_size((a.w, a.h), (b.w, b.h))?
+    if a.w < 8 || a.h < 8 { fail .TooSmall }
+    if !a.see_through() && !b.see_through() { return heat_of(Duo { a, b, background: .None }, workers) }
+    let duo = Duo { a, b, background: .Some(DARK) }
+    let dark = heat_of(duo, workers)
+    duo.background = .Some(BRIGHT)
+    let bright = heat_of(duo, workers)
+    if bright.score < dark.score { bright } else { dark }
+}
+
+/// The colours of [[glow]], from no damage to the worst.
+priv const RAMP: [[f32; 3]; 4] = [[0.0, 0.0, 0.0], [150.0, 8.0, 18.0], [255.0, 92.0, 30.0], [255.0, 244.0, 214.0]]
+
+/// The original in dim gray with the heat over it, as RGBA. A pixel's colour says what the whole
+/// picture would score if all of it were as bad: plain gray from 90 up, then blood red, and white
+/// from -50 down. The same colour means the same damage in every picture.
+pub fn Heat.paint(heat: Heat) -> Vec<u8> needs { std.tasks.Tasks } {
+    let table: Vec<f32> = [std.f64.clamp((90.0 - score_of(std.f64.pow(i.to_f64() / 256.0, 4.0))) / 140.0, 0.0, 1.0).to_f32() * 3.0 for i in 0..1024u64]
+    glow(heat.w, heat.gray, heat.share, (heat.w * heat.h).to_f32(), table)
+}
+
+/// Lays colours over `gray`, `w` pixels a row. `table` holds how far up [[RAMP]] an amount of damage
+/// goes, spaced by its fourth root because the colours change fastest near zero.
+@overflow(wrap)
+priv fn glow(w: u64, gray: [u8], damage: [f32], by: f32, table: [f32]) -> Vec<u8> needs { std.tasks.Tasks } {
+    let out = Vec.filled(gray.len() * 4, 255u8)
+    let row = w * 64
+    let tbl = table[0..1024]
+    std.tasks.par_for_chunks_mut<u8>(mut out.view_of_mut(), row * 4, { band, mut chunk =>
+        let base = band * row
+        let n = chunk.len() / 4
+        let dmg = damage[base..base + n]
+        let gr = gray[base..base + n]
+        let by_v = splat(by)
+        let s256 = splat(256.0)
+        let zero = splat(0.0)
+        let one = splat(1.0)
+        let two = splat(2.0)
+        let c255 = splat(255.0)
+        let dim_k = splat(0.45)
+        let r0a = splat(RAMP[0][0]); let r0b = splat(RAMP[1][0]); let r0c = splat(RAMP[2][0]); let r0d = splat(RAMP[3][0])
+        let g0a = splat(RAMP[0][1]); let g0b = splat(RAMP[1][1]); let g0c = splat(RAMP[2][1]); let g0d = splat(RAMP[3][1])
+        let b0a = splat(RAMP[0][2]); let b0b = splat(RAMP[1][2]); let b0c = splat(RAMP[2][2]); let b0d = splat(RAMP[3][2])
+        let i: u64 = 0
+        while i + LANES <= n {
+            let aa = (std.simd.f32x8.sqrt(std.simd.f32x8.sqrt(load(dmg, i) * by_v)) * s256).to_array()
+            let tv = std.simd.f32x8.from_array([
+                tbl[std.num.min(aa[0].to_u64(), 1023)], tbl[std.num.min(aa[1].to_u64(), 1023)],
+                tbl[std.num.min(aa[2].to_u64(), 1023)], tbl[std.num.min(aa[3].to_u64(), 1023)],
+                tbl[std.num.min(aa[4].to_u64(), 1023)], tbl[std.num.min(aa[5].to_u64(), 1023)],
+                tbl[std.num.min(aa[6].to_u64(), 1023)], tbl[std.num.min(aa[7].to_u64(), 1023)],
+            ])
+            let g8 = std.bytes.load_u64_le(gr, i)
+            let gv = std.simd.f32x8.from_array([
+                (g8 & 255).to_f32(), ((g8 >> 8) & 255).to_f32(),
+                ((g8 >> 16) & 255).to_f32(), ((g8 >> 24) & 255).to_f32(),
+                ((g8 >> 32) & 255).to_f32(), ((g8 >> 40) & 255).to_f32(),
+                ((g8 >> 48) & 255).to_f32(), (g8 >> 56).to_f32(),
+            ])
+            let m0 = tv < one
+            let m1 = tv < two
+            let kf = std.simd.f32x8.select(m0, zero, std.simd.f32x8.select(m1, one, two))
+            let u = tv - kf
+            let om = one - u
+            let dim = (gv * dim_k) * std.simd.f32x8.max(one - tv, zero)
+            let cr0 = std.simd.f32x8.select(m0, r0a, std.simd.f32x8.select(m1, r0b, r0c))
+            let cr1 = std.simd.f32x8.select(m0, r0b, std.simd.f32x8.select(m1, r0c, r0d))
+            let cg0 = std.simd.f32x8.select(m0, g0a, std.simd.f32x8.select(m1, g0b, g0c))
+            let cg1 = std.simd.f32x8.select(m0, g0b, std.simd.f32x8.select(m1, g0c, g0d))
+            let cb0 = std.simd.f32x8.select(m0, b0a, std.simd.f32x8.select(m1, b0b, b0c))
+            let cb1 = std.simd.f32x8.select(m0, b0b, std.simd.f32x8.select(m1, b0c, b0d))
+            let rv = std.simd.f32x8.min((cr0 * om + cr1 * u) + dim, c255).to_array()
+            let gv_out = std.simd.f32x8.min((cg0 * om + cg1 * u) + dim, c255).to_array()
+            let bv = std.simd.f32x8.min((cb0 * om + cb1 * u) + dim, c255).to_array()
+            for k in 0..LANES {
+                let px: u32 = rv[k].to_u8().to_u32()
+                    | (gv_out[k].to_u8().to_u32() << 8)
+                    | (bv[k].to_u8().to_u32() << 16)
+                    | 0xff00_0000u32
+                std.bytes.store_u32_le_slice(mut chunk, (i + k) * 4, px)
+            }
+            i += LANES
+        }
+        while i < n {
+            let at = std.f32.sqrt(std.f32.sqrt(dmg[i] * by)) * 256.0
+            let t = tbl[std.num.min(at.to_u64(), 1023)]
+            let k = std.num.min(t.to_u64(), 2)
+            let u = t - k.to_f32()
+            let dim = gr[i].to_f32() * 0.45 * std.f32.max(1.0 - t, 0.0)
+            for c in 0..3 { chunk[i * 4 + c] = std.f32.min(RAMP[k][c] * (1.0 - u) + RAMP[k + 1][c] * u + dim, 255.0).to_u8() }
+            i += 1
+        }
+    })
+    out
+}
+
+/// [[Heat.paint]] as a PNG file.
+pub fn Heat.png(heat: Heat) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    png_encode(image.Image { w: heat.w.to_u32(), h: heat.h.to_u32(), pixels: heat.paint() })?
+}

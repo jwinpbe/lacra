@@ -1,0 +1,580 @@
+/// Butteraugli: how far a copy drifts from its original at the worst visible spot.
+///
+/// A port of libjxl's `lib/jxl/butteraugli/butteraugli.cc`, Copyright (c) the JPEG XL Project
+/// Authors, under its BSD-3-Clause licence. It uses `butteraugli_main`'s defaults: 80 nits and no
+/// extra weight on ringing over blur.
+///
+/// libjxl runs every filter over whole planes. Here the picture is cut into tiles, and a worker
+/// walks a tile's rows once with all the filters in step, each a few rows behind the one that feeds
+/// it. Only the rows some filter still needs are kept, so a tile's working set stays inside L2.
+/// [[butter_filters.blood]] has the filters.
+namespace lacra
+
+/// Butteraugli comparison result.
+pub struct Butter {
+    w: u64,
+    h: u64,
+    /// The largest value in `map`. Under 1 the copy passes for the original; over 2 the damage shows.
+    distance: f64,
+    /// The 3-norm `butteraugli_main` prints: the mean of the map's 3-, 6- and 12-norms.
+    norm3: f64,
+    /// Every pixel's distance, row by row.
+    map: Vec<f32>,
+    /// The original's brightness, to draw the map over.
+    gray: Vec<u8>,
+}
+
+/// The original in dim gray with the damage over it, as RGBA: plain gray up to a distance of 1,
+/// blood red at 2, orange at 4 and white from 8 up.
+pub fn Butter.paint(b: Butter) -> Vec<u8> needs { std.tasks.Tasks } {
+    let table: Vec<f32> = [std.f64.clamp(4.0 * std.f64.log2(std.num.max(i, 1).to_f64() / 256.0), 0.0, 3.0).to_f32() for i in 0..1024u64]
+    glow(b.w, b.gray, b.map, 1.0, table)
+}
+
+/// [[Butter.paint]] as a PNG file.
+pub fn Butter.png(b: Butter) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    png_encode(image.Image { w: b.w.to_u32(), h: b.h.to_u32(), pixels: b.paint() })?
+}
+
+/// Compares two pictures already in memory with Butteraugli, on every thread the caller's pool has.
+/// Takes what [[score_pixels]] takes.
+pub fn butter_pixels(original: [u8], distorted: [u8], w: u64, h: u64, layout: Layout) -> Butter
+    needs { std.tasks.Tasks }
+    fails { Mismatch }
+{
+    if w < 8 || h < 8 { fail .TooSmall }
+    butter_pictures(Picture.new(original, w, h, layout)?, Picture.new(distorted, w, h, layout)?, std.tasks.Tasks.width())?
+}
+
+/// Compares two picture files with Butteraugli. Reads what [[score_files]] reads. Without `paint` it
+/// is quicker, but the result can't be drawn.
+pub fn butter_files(original: str, distorted: str, managed: bool = true, paint: bool = true) -> Butter
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch }
+{
+    let (a, b, shared_turn, workers) = open_pair(original, distorted, managed)?
+    let butter = butter_pictures(move a, move b, workers, paint)?
+    if shared_turn is .Some(turn) { turn_maps(mut butter.map, mut butter.gray, mut butter.w, mut butter.h, turn) }
+    butter
+}
+
+/// Next to an HDR original linear 1.0 is [[SDR_WHITE]] nits, but it is [[NITS]] in the filters.
+priv const HDR_LIGHT: f64 = 255.0 / 80.0
+
+/// The D50 white libjxl writes into ICC profiles.
+priv const LIBJXL_D50: [f64; 3] = [0.96422, 1.0, 0.82521]
+/// The red, green and blue of the sRGB profile it writes, in 65536ths.
+priv const LIBJXL_SRGB: Matrix = Matrix { m: [28575.0, 25238.0, 9378.0, 14581.0, 46983.0, 3973.0, 912.0, 6363.0, 46806.0] }
+
+/// What [[Churn.read]] still does to a picture's light: [[roughen]] it if `roughly`, then apply the
+/// matrix. A tile at half size leaves the matrix until after halving, for a quarter of the pixels.
+@derive(Copy)
+priv struct Finish { mix: Option<Matrix>, roughly: bool }
+
+/// Takes the matrix off a picture's profile, for light `by` times as strong and as close to libjxl's
+/// as can be. libjxl passes HDR colours with other primaries than sRGB's through ICC profiles, which
+/// hold 65536ths, and a colour library that [[roughen]]s them.
+priv fn Picture.take_finish(mut p: Picture, by: f64) -> Finish {
+    // With other primaries, libjxl's colour library reads the curve from a profile instead.
+    if p.profile.tones.len() == 1 && p.profile.tones[0] is .Srgb && (p.layout is .Float || p.profile.mix is .None) { p.profile.tones = [.SrgbFloat] }
+    if by != 1.0 { Profile.scale(mut p.profile, by) }
+    let mix = p.profile.mix
+    p.profile.mix = .None
+    if !Profile.is_hdr(p.profile) || p.layout is .Gray8 | .GrayAlpha8 | .Gray16 | .GrayAlpha16 { return Finish { mix, roughly: false } }
+    let gain = p.profile.tones[0].peak() / SDR_WHITE * by
+    let to_srgb = (mix ?? IDENTITY).times(Matrix.diagonal([1.0 / gain; 3]))
+    if to_srgb.near(IDENTITY, 1.0e-9) { return Finish { mix, roughly: false } }
+    let to_icc = adapt(d65(), LIBJXL_D50).times(rgb_to_xyz(SRGB_XY, d65())).times(to_srgb)
+    for i in 0..9 { to_icc.m[i] = std.f64.round(to_icc.m[i] * 65536.0) }
+    Finish { mix: .Some(LIBJXL_SRGB.inverse().times(to_icc).times(Matrix.diagonal([gain; 3]))), roughly: true }
+}
+
+/// Transparent pictures are blended onto the gray that comes out worse. Only [[Butter.paint]] needs
+/// `paint`.
+priv fn butter_pictures(move a: Picture, move b: Picture, workers: u64, paint: bool = true) -> Butter needs { std.tasks.Tasks } fails { Mismatch } {
+    same_size((a.w, a.h), (b.w, b.h))?
+    if a.w < 8 || a.h < 8 { fail .TooSmall }
+    // The original sets the light for both.
+    let light = if Profile.is_hdr(a.profile) { HDR_LIGHT } else { 1.0 }
+    let finish = [a.take_finish(light), b.take_finish(light)]
+    let blend = a.see_through() || b.see_through()
+    let duo = Duo { a, b, background: if blend { .Some(DARK) } else { .None } }
+    let butter = butter_of(duo, finish, workers)
+    if blend {
+        duo.background = .Some(BRIGHT)
+        let bright = butter_of(duo, finish, workers)
+        if bright.distance > butter.distance { butter = bright } else { duo.background = .Some(DARK) }
+    }
+    if paint {
+        a.profile.mix = finish[0].mix
+        butter.gray = gray_of(Duo { a, b, background: duo.background })
+    }
+    butter
+}
+
+/// Rows are counted from here, so that the ones above the picture don't go negative.
+priv const TOP: u64 = 96
+/// Floats before and after each row, for the widest filter to read past its ends.
+priv const WING: u64 = 16
+
+/// How far each filter still reaches from the pixels a tile answers for, with all those after it:
+/// 3 pixels for the erosion, 6 for the mask's blur, then 3, 7, 16 and 2 for the other blurs.
+priv const CALM_NEED: u64 = 3
+priv const HIGH_NEED: u64 = 9
+priv const MIDDLE_NEED: u64 = 12
+priv const LOW_NEED: u64 = 19
+priv const LENS_NEED: u64 = 35
+priv const READ_NEED: u64 = 37
+
+/// The last rows of a few planes. Rows outside the picture read as `blank`.
+priv struct Ring { rows: Vec<f32>, planes: u64, stride: u64, deep: u64, end: u64 }
+
+priv fn wipe(mut xs: [f32], v: f32) { xs.fill(v) }
+
+priv fn Ring.new() -> Ring { Ring { rows: [], planes: 0, stride: 0, deep: 1, end: 0 } }
+
+priv fn Ring.reset(mut r: Ring, planes: u64, deep: u64, stride: u64, end: u64, blank: f32) {
+    let need = planes * (deep + 1) * stride
+    if r.rows.len() < need { r.rows = Vec.filled(need, blank) } else if r.stride != stride { wipe(mut r.rows[0..need], blank) }
+    r.planes = planes
+    r.stride = stride
+    r.deep = deep
+    r.end = end
+}
+
+/// Where the first pixel of row `y` is, in the first plane. The next plane's is `stride` further.
+@inline(always)
+priv fn Ring.at(r: Ring, y: u64) -> u64 {
+    let slot = if y >= TOP && y < r.end { y % r.deep } else { r.deep }
+    slot * r.planes * r.stride + WING
+}
+
+/// Where the nine rows around row `y` are.
+priv fn Ring.nine(r: Ring, y: u64) -> [u64; 9] {
+    let rows = [0u64; 9]
+    for i in 0..9 { rows[i] = r.at(y + i - 4) }
+    rows
+}
+
+/// Everything one worker keeps between rows. Planes hold the original's channels first.
+///
+/// libjxl blurs across before it blurs down, and the last digits depend on it. So rows are blurred
+/// across as soon as they are there, into the `wide_` planes.
+priv struct Churn {
+    light: Ring,
+    wide_light: Ring,
+    xyb: Ring,
+    wide_xyb: Ring,
+    /// XYB without its lowest frequencies.
+    middle: Ring,
+    wide_middle: Ring,
+    /// What is left of X and Y above the middle frequencies.
+    high: Ring,
+    wide_high: Ring,
+    /// Weighted differences for the line filters: the finest detail and the high frequencies in Y
+    /// and X, then the middle ones, which come earlier and wait longer.
+    fine: Ring,
+    slow: Ring,
+    /// How busy each picture is, which hides damage.
+    wide_busy: Ring,
+    calm: Ring,
+    /// Squared error so far, in detail and in flat colour.
+    detail: Ring,
+    flat: Ring,
+    /// Two rows of how busy the pictures are, before any blur.
+    busy: Vec<f32>,
+    /// Six blurred rows.
+    soft: Vec<f32>,
+    /// Reusable per-tile blurs.
+    b_lens: Blur,
+    b_low: Blur,
+    b_middle: Blur,
+    b_high: Blur,
+    b_busy: Blur,
+    /// The row being read, and for a tile at half size the two it comes from.
+    here: Planes,
+    above: Planes,
+    below: Planes,
+}
+
+priv fn Churn.new() -> Churn {
+    let empty_k = Kernel { reach: 0, raw: [0.0; 17], tap: [0.0; 17] }
+    Churn {
+        light: Ring.new(), wide_light: Ring.new(), xyb: Ring.new(), wide_xyb: Ring.new(),
+        middle: Ring.new(), wide_middle: Ring.new(), high: Ring.new(), wide_high: Ring.new(),
+        fine: Ring.new(), slow: Ring.new(), wide_busy: Ring.new(), calm: Ring.new(), detail: Ring.new(), flat: Ring.new(),
+        busy: [], soft: [],
+        b_lens: Blur { kernel: empty_k, sides: [], real: 0 },
+        b_low: Blur { kernel: empty_k, sides: [], real: 0 },
+        b_middle: Blur { kernel: empty_k, sides: [], real: 0 },
+        b_high: Blur { kernel: empty_k, sides: [], real: 0 },
+        b_busy: Blur { kernel: empty_k, sides: [], real: 0 },
+        here: Planes.new(0), above: Planes.new(0), below: Planes.new(0),
+    }
+}
+
+/// One tile's place: the pixels it answers for, and the columns it reads around them.
+@derive(Copy)
+priv struct Plot { area: Area, w: u64, h: u64, x: u64, lead: u64, real: u64, width: u64, stride: u64, half: bool }
+
+priv fn Plot.new(area: Area, w: u64, h: u64, half: bool) -> Plot {
+    let lead = std.num.min(area.x, whole(READ_NEED))
+    let real = std.num.min(area.x + area.w + whole(READ_NEED), w) - (area.x - lead)
+    Plot { area, w, h, x: area.x - lead, lead, real, width: whole(real), stride: whole(real) + 2 * WING, half }
+}
+
+/// The columns a filter works on when `need` more on each side are wanted later.
+priv fn Plot.span(p: Plot, need: u64) -> Span {
+    let need = whole(need)
+    Span { from: p.lead - std.num.min(p.lead, need), to: std.num.min(p.lead + whole(p.area.w) + need, p.width) }
+}
+
+/// Whether a filter has work at row `y`.
+@inline
+priv fn Plot.wants(p: Plot, y: u64, need: u64) -> bool {
+    y >= TOP && y < TOP + p.h && y + need >= TOP + p.area.y && y < TOP + p.area.y + p.area.h + need
+}
+
+/// The blurs' weights, the same for every tile.
+priv struct Blurs { lens: Kernel, low: Kernel, middle: Kernel, high: Kernel, busy: Kernel }
+
+/// The distances of one tile, `whole(area.w)` floats a row.
+priv fn churn<R: Rows>(rows: R, finish: [Finish; 2], blurs: Blurs, p: Plot, mut c: Churn) -> Vec<f32> {
+    let end = TOP + p.h
+    c.light.reset(6, 3, p.stride, end, 0.0)
+    c.wide_light.reset(6, 5, p.stride, end, 0.0)
+    c.xyb.reset(6, 17, p.stride, end, 0.0)
+    c.wide_xyb.reset(6, 33, p.stride, end, 0.0)
+    c.middle.reset(6, 8, p.stride, end, 0.0)
+    c.wide_middle.reset(6, 15, p.stride, end, 0.0)
+    c.high.reset(4, 4, p.stride, end, 0.0)
+    c.wide_high.reset(4, 7, p.stride, end, 0.0)
+    c.fine.reset(4, 9, p.stride, end, 0.0)
+    c.slow.reset(2, 12, p.stride, end, 0.0)
+    c.wide_busy.reset(2, 13, p.stride, end, 0.0)
+    c.calm.reset(1, 7, p.stride, end, FAR)
+    c.detail.reset(1, 13, p.stride, end, 0.0)
+    c.flat.reset(1, 20, p.stride, end, 0.0)
+    if c.busy.len() < 2 * p.stride { c.busy = Vec.filled(2 * p.stride, 0.0) } else { wipe(mut c.busy[0..2 * p.stride], 0.0) }
+    if c.soft.len() < 6 * p.stride { c.soft = Vec.filled(6 * p.stride, 0.0) }
+    c.here.reset(p.width)
+    if p.half {
+        c.above.reset(2 * p.width + LANES)
+        c.below.reset(2 * p.width + LANES)
+    }
+    c.b_lens.reset(blurs.lens, p)
+    c.b_low.reset(blurs.low, p)
+    c.b_middle.reset(blurs.middle, p)
+    c.b_high.reset(blurs.high, p)
+    c.b_busy.reset(blurs.busy, p)
+    let step = whole(p.area.w)
+    let out = Vec.filled(step * p.area.h, 0.0f32)
+    let first = TOP + p.area.y
+    for t in first - READ_NEED..first + p.area.h + READ_NEED {
+        if p.wants(t, READ_NEED) { c.read(rows, finish, p, t) }
+        if p.wants(t - 2, LENS_NEED) { c.see(p, t - 2) }
+        if p.wants(t - 18, LOW_NEED) { c.split_low(p, t - 18) }
+        if p.wants(t - 25, MIDDLE_NEED) { c.split_middle(p, t - 25) }
+        if p.wants(t - 28, HIGH_NEED) { c.split_high(p, t - 28) }
+        if p.wants(t - 32, 0) { c.trace(p, t - 32) }
+        if p.wants(t - 34, CALM_NEED) { c.settle(p, t - 34) }
+        if p.wants(t - 37, 0) {
+            let at = (t - 37 - first) * step
+            c.finish(p, t - 37, mut out[at..at + step])
+        }
+    }
+    out
+}
+
+priv fn Planes.roughen(mut p: Planes, n: u64) {
+    roughen(mut p.r[0..n])
+    roughen(mut p.g[0..n])
+    roughen(mut p.b[0..n])
+}
+
+/// Blurs row `y` of every plane of `from` along itself.
+priv fn blur_across(from: Ring, by: Blur, y: u64, span: Span, mut wide: Ring) {
+    let at = from.at(y)
+    let to = wide.at(y)
+    for plane in 0..from.planes {
+        let row = to + plane * from.stride
+        by.across(from.rows, at + plane * from.stride, span, mut wide.rows[row..row + from.stride - WING])
+    }
+}
+
+/// Reads row `y` of both pictures as linear light.
+priv fn Churn.read<R: Rows>(mut c: Churn, rows: R, finish: [Finish; 2], p: Plot, y: u64) {
+    let to = c.light.at(y)
+    let row = y - TOP
+    for which in 0..2 {
+        if p.half {
+            let n = std.num.min(2 * p.real, rows.width() - 2 * p.x)
+            c.above.read(rows, which, 2 * row, 2 * p.x, whole(n))
+            c.below.read(rows, which, std.num.min(2 * row + 1, rows.height() - 1), 2 * p.x, whole(n))
+            if finish[which].roughly {
+                c.above.roughen(whole(n))
+                c.below.roughen(whole(n))
+            }
+            if n % 2 == 1 {
+                c.above.repeat_last(n)
+                c.below.repeat_last(n)
+            }
+            halve_in_turn(c.above.r, c.below.r, mut c.here.r[0..p.real])
+            halve_in_turn(c.above.g, c.below.g, mut c.here.g[0..p.real])
+            halve_in_turn(c.above.b, c.below.b, mut c.here.b[0..p.real])
+        } else {
+            c.here.read(rows, which, row, p.x, p.width)
+            if finish[which].roughly { c.here.roughen(p.width) }
+        }
+        if finish[which].mix is .Some(m) {
+            mix_row(m, mut c.here.r[0..p.width], mut c.here.g[0..p.width], mut c.here.b[0..p.width])
+        }
+        let at = to + 3 * which * p.stride
+        copy(c.here.r[0..p.width], mut c.light.rows[at..at + p.width])
+        copy(c.here.g[0..p.width], mut c.light.rows[at + p.stride..at + p.stride + p.width])
+        copy(c.here.b[0..p.width], mut c.light.rows[at + 2 * p.stride..at + 2 * p.stride + p.width])
+    }
+    // Past an edge the picture is mirrored.
+    for plane in 0..6 {
+        let row = to + plane * p.stride
+        c.light.rows[row - 1] = c.light.rows[row]
+        c.light.rows[row - 2] = c.light.rows[row + 1]
+        c.light.rows[row + p.real] = c.light.rows[row + p.real - 1]
+        c.light.rows[row + p.real + 1] = c.light.rows[row + p.real - 2]
+    }
+    blur_across(c.light, c.b_lens, y, Span { from: 0, to: p.width }, mut c.wide_light)
+}
+
+/// Turns row `y` into XYB as an eye adapted to the light around each pixel would.
+priv fn Churn.see(mut c: Churn, p: Plot, y: u64) {
+    let last = TOP + p.h - 1
+    let up = [if y > TOP { y - 1 } else { TOP }, if y > TOP + 1 { y - 2 } else { 2 * TOP + 1 - y }]
+    let down = [std.num.min(y + 1, last), if y + 2 <= last { y + 2 } else { 2 * last - 1 - y }]
+    let ends = Ends { up: [0; 16], down: [0; 16] }
+    for i in 0..2 {
+        ends.up[i] = c.wide_light.at(up[i])
+        ends.down[i] = c.wide_light.at(down[i])
+    }
+    for plane in 0..6 {
+        let at = plane * p.stride
+        c.b_lens.kernel.blur(c.wide_light.rows, c.wide_light.at(y), ends, at, mut c.soft[at..at + p.width])
+    }
+    let mid = c.light.at(y)
+    let to = c.xyb.at(y)
+    for k in 0..2 {
+        let at = 3 * k * p.stride
+        opsin_row(c.light.rows[mid + at..], c.soft[at..], p.stride, p.width, mut c.xyb.rows[to + at..to + at + 3 * p.stride - WING])
+        for plane in 0..3 {
+            let row = to + at + plane * p.stride
+            wipe(mut c.xyb.rows[row + p.real..row + p.width], 0.0)
+        }
+    }
+    blur_across(c.xyb, c.b_low, y, p.span(LOW_NEED), mut c.wide_xyb)
+}
+
+/// Blurs row `y` of every plane of `from` down its columns into `soft`.
+priv fn blur_down(from: Ring, by: Blur, y: u64, h: u64, span: Span, mut soft: [f32]) {
+    let k = by.kernel
+    let whole = k.fits(y - TOP, h)
+    let mid = from.at(y)
+    let ends = Ends { up: [0; 16], down: [0; 16] }
+    let rows = [0u64; 33]
+    if whole {
+        for i in 0..k.reach {
+            ends.up[i] = from.at(y - 1 - i)
+            ends.down[i] = from.at(y + 1 + i)
+        }
+    } else {
+        let first = y - std.num.min(y - TOP, k.reach)
+        for i in 0..2 * k.reach + 1 { rows[i] = from.at(first + i) }
+    }
+    for plane in 0..from.planes {
+        let at = plane * from.stride + span.from
+        let end = plane * from.stride + span.to
+        if whole { k.blur(from.rows, mid, ends, at, mut soft[at..end]) } else { k.blur_side(from.rows, rows, at, y - TOP, h, mut soft[at..end]) }
+    }
+}
+
+/// Takes the lowest frequencies out of row `y` and compares them.
+priv fn Churn.split_low(mut c: Churn, p: Plot, y: u64) {
+    let span = p.span(LOW_NEED)
+    blur_down(c.wide_xyb, c.b_low, y, p.h, span, mut c.soft)
+    let from = c.xyb.at(y)
+    let to = c.middle.at(y)
+    let flat = c.flat.at(y)
+    low_row(c.xyb.rows[from..], c.soft, p.stride, span,
+        mut c.middle.rows[to..to + 6 * p.stride - WING], mut c.flat.rows[flat..flat + p.width])
+    blur_across(c.middle, c.b_middle, y, p.span(MIDDLE_NEED), mut c.wide_middle)
+}
+
+priv fn Churn.split_middle(mut c: Churn, p: Plot, y: u64) {
+    let span = p.span(MIDDLE_NEED)
+    blur_down(c.wide_middle, c.b_middle, y, p.h, span, mut c.soft)
+    let from = c.middle.at(y)
+    let high = c.high.at(y)
+    let slow = c.slow.at(y)
+    let detail = c.detail.at(y)
+    middle_row(c.middle.rows[from..], c.soft, p.stride, span,
+        mut c.high.rows[high..high + 4 * p.stride - WING],
+        mut c.slow.rows[slow..slow + 2 * p.stride - WING],
+        mut c.detail.rows[detail..detail + p.width])
+    blur_across(c.high, c.b_high, y, p.span(HIGH_NEED), mut c.wide_high)
+}
+
+priv fn Churn.split_high(mut c: Churn, p: Plot, y: u64) {
+    let span = p.span(HIGH_NEED)
+    blur_down(c.wide_high, c.b_high, y, p.h, span, mut c.soft)
+    let from = c.high.at(y)
+    let fine = c.fine.at(y)
+    let wide = c.wide_busy.at(y)
+    let detail = c.detail.at(y)
+    high_row(c.high.rows[from..], c.soft, p.stride, span,
+        mut c.fine.rows[fine..fine + 4 * p.stride - WING],
+        mut c.busy[WING..],
+        mut c.detail.rows[detail..detail + p.width])
+    for plane in 0..2 {
+        let to = wide + plane * p.stride
+        c.b_busy.across(c.busy, WING + plane * p.stride, p.span(CALM_NEED), mut c.wide_busy.rows[to..to + p.width])
+    }
+}
+
+/// Runs the line filters over the differences around row `y`.
+priv fn Churn.trace(mut c: Churn, p: Plot, y: u64) {
+    let span = p.span(0)
+    let detail = c.detail.at(y)
+    let from = detail + span.from
+    let to = detail + span.to
+    let fine = c.fine.nine(y)
+    let slow = c.slow.nine(y)
+    for plane in 0..2 {
+        trace_full(Nine.of(c.fine.rows, fine, plane * p.stride + span.from, to - from), mut c.detail.rows[from..to])
+        trace_sparse(Nine.of(c.fine.rows, fine, (plane + 2) * p.stride + span.from, to - from), mut c.detail.rows[from..to])
+        trace_sparse(Nine.of(c.slow.rows, slow, plane * p.stride + span.from, to - from), mut c.detail.rows[from..to])
+    }
+}
+
+/// Blurs how busy both pictures are and counts the difference as damage.
+priv fn Churn.settle(mut c: Churn, p: Plot, y: u64) {
+    let span = p.span(CALM_NEED)
+    blur_down(c.wide_busy, c.b_busy, y, p.h, span, mut c.soft)
+    let calm = c.calm.at(y)
+    let detail = c.detail.at(y)
+    let at = span.from
+    while at < span.to {
+        let a = load(c.soft, at)
+        let gap = a - load(c.soft, p.stride + at)
+        store(a, mut c.calm.rows, calm + at)
+        store(fma(gap * gap, splat(10.0), load(c.detail.rows, detail + at)), mut c.detail.rows, detail + at)
+        at += LANES
+    }
+    wipe(mut c.calm.rows[calm + p.real..calm + p.width], FAR)
+}
+
+priv fn Churn.finish(c: Churn, p: Plot, y: u64, mut out: [f32]) {
+    let calm = [c.calm.at(y - 3) + p.lead, c.calm.at(y) + p.lead, c.calm.at(y + 3) + p.lead]
+    finish_row(c.calm.rows, calm, c.detail.rows[c.detail.at(y) + p.lead..], c.flat.rows[c.flat.at(y) + p.lead..], mut out)
+}
+
+/// About how wide a tile gets. Its rows then fit a core's L2 with room to spare.
+priv const TILE: u64 = 224
+
+/// How one size of the picture is cut into tiles.
+priv fn tiles_of(w: u64, h: u64, workers: u64) -> Grid {
+    let step_x = step_for(w, (w + TILE - 1) / TILE, LANES)
+    let columns = (w + step_x - 1) / step_x
+    // Every tile also works through rows that belong to its neighbours, so short ones cost too much.
+    let step_y = if workers == 1 { step_for(h, 1, 4) } else { std.num.max(step_for(h, (workers + columns - 1) / columns, 4), 96) }
+    Grid { w, h, columns, step_x, step_y }
+}
+
+/// Copies rows `[y0 .. y0 + rows.len() / g.w)` from `tiles` into `rows`.
+priv fn lay_rows(g: Grid, tiles: [Vec<f32>], y0: u64, mut rows: [f32]) {
+    let n_rows = rows.len() / g.w
+    for r in 0..n_rows {
+        let y = y0 + r
+        let band = y / g.step_y
+        let ty = y - band * g.step_y
+        for column in 0..g.columns {
+            let area = g.area(band * g.columns + column)
+            let tile = tiles[band * g.columns + column]
+            let src_off = ty * whole(area.w)
+            copy(tile[src_off..src_off + area.w], mut rows[r * g.w + area.x..r * g.w + area.x + area.w])
+        }
+    }
+}
+
+/// The map of one picture from its tiles, with the half-size one mixed in and its norms computed
+/// in fixed-height strips so every run and worker count sums the same order.
+priv fn lay_map_peak(g: Grid, tiles: [Vec<f32>], half: [f32], half_w: u64) -> (Vec<f32>, Peak) needs { std.tasks.Tasks } {
+    let map = Vec.filled(g.w * g.h, 0.0f32)
+    let strip: u64 = 64
+    let n_strips = (g.h + strip - 1) / strip
+    let peaks = Mutex.new(Vec.filled(n_strips, NO_PEAK))
+    std.tasks.par_for_chunks_mut<f32>(mut map.view_of_mut(), g.w * strip, { idx, mut chunk =>
+        let y0 = idx * strip
+        lay_rows(g, tiles, y0, mut chunk)
+        if !half.is_empty() {
+            for row in 0..chunk.len() / g.w {
+                let from = (y0 + row) / 2 * half_w
+                mix_row_below(half[from..from + half_w], mut chunk[row * g.w..(row + 1) * g.w])
+            }
+        }
+        peaks.with { mut ps => ps[idx] = Peak.of(chunk) }
+    })
+    let total = NO_PEAK
+    for p in Mutex.into_inner(move peaks) { total.add(p) }
+    (move map, total)
+}
+
+/// Compares `rows` at full and at half size. Damage too broad to see up close shows at half size.
+priv fn butter_of<R: Rows + std.Shareable>(rows: R, finish: [Finish; 2], workers: u64) -> Butter needs { std.tasks.Tasks } {
+    let w = rows.width()
+    let h = rows.height()
+    let full = tiles_of(w, h, workers)
+    let half = tiles_of((w + 1) / 2, (h + 1) / 2, workers)
+    // Under 8 pixels the half-size picture says nothing.
+    let halves = if half.w >= 8 && half.h >= 8 { half.blocks() } else { 0 }
+    let blurs = Blurs {
+        lens: Kernel.new(1.2),
+        low: Kernel.new(7.15593339443),
+        middle: Kernel.new(3.22489901262),
+        high: Kernel.new(1.56416327805),
+        busy: Kernel.new(2.7),
+    }
+    let count = halves + full.blocks()
+    let threads = std.num.min(count, workers)
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.for_n_bounded(threads, threads) { _ =>
+        let scratch = Churn.new()
+        let done: Vec<(u64, Vec<f32>)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= count { break }
+            // The larger tiles go first, so none is left running alone at the end.
+            let plot = if i < full.blocks() {
+                Plot.new(full.area(i), w, h, false)
+            } else {
+                Plot.new(half.area(i - full.blocks()), half.w, half.h, true)
+            }
+            done.push((i, churn(rows, finish, blurs, plot, mut scratch)))
+        }
+        done
+    }
+    let tiles: Vec<Vec<f32>> = [[] for _ in 0..count]
+    for p in 0..parts.len() {
+        while !parts[p].is_empty() {
+            let (i, tile) = parts[p].pop() ?? break
+            tiles[i] = move tile
+        }
+    }
+    let below: Vec<f32> = if halves > 0 {
+        let b = Vec.filled(half.w * half.h, 0.0f32)
+        let strip: u64 = 64
+        std.tasks.par_for_chunks_mut<f32>(mut b.view_of_mut(), half.w * strip, { idx, mut chunk =>
+            lay_rows(half, tiles[full.blocks()..], idx * strip, mut chunk)
+        })
+        move b
+    } else { [] }
+    let (map, peak) = lay_map_peak(full, tiles[0..full.blocks()], below, half.w)
+    Butter { w, h, distance: peak.top.to_f64(), norm3: peak.norm3(w * h), map, gray: [] }
+}

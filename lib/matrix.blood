@@ -1,0 +1,116 @@
+/// Row-major 3x3 matrices for building colour conversions. Pixels go through [[mix_row]].
+namespace lacra
+
+@derive(Copy)
+pub struct Matrix { priv m: [f64; 9] }
+
+priv const IDENTITY: Matrix = Matrix { m: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0] }
+
+pub fn Matrix.of(m: [f64; 9]) -> Matrix { Matrix { m } }
+
+pub fn Matrix.diagonal(d: [f64; 3]) -> Matrix {
+    Matrix { m: [d[0], 0.0, 0.0, 0.0, d[1], 0.0, 0.0, 0.0, d[2]] }
+}
+
+pub fn Matrix.times(a: Matrix, b: Matrix) -> Matrix {
+    let out = [0.0f64; 9]
+    for row in 0..3 {
+        for col in 0..3 {
+            out[row * 3 + col] = a.m[row * 3] * b.m[col] + a.m[row * 3 + 1] * b.m[3 + col] + a.m[row * 3 + 2] * b.m[6 + col]
+        }
+    }
+    Matrix { m: out }
+}
+
+priv fn Matrix.apply(a: Matrix, v: [f64; 3]) -> [f64; 3] {
+    let m = a.m
+    [
+        m[0] * v[0] + m[1] * v[1] + m[2] * v[2],
+        m[3] * v[0] + m[4] * v[1] + m[5] * v[2],
+        m[6] * v[0] + m[7] * v[1] + m[8] * v[2],
+    ]
+}
+
+pub fn Matrix.inverse(a: Matrix) -> Matrix {
+    let m = a.m
+    let c0 = m[4] * m[8] - m[5] * m[7]
+    let c1 = m[5] * m[6] - m[3] * m[8]
+    let c2 = m[3] * m[7] - m[4] * m[6]
+    let d = 1.0 / (m[0] * c0 + m[1] * c1 + m[2] * c2)
+    Matrix { m: [
+        c0 * d, (m[2] * m[7] - m[1] * m[8]) * d, (m[1] * m[5] - m[2] * m[4]) * d,
+        c1 * d, (m[0] * m[8] - m[2] * m[6]) * d, (m[2] * m[3] - m[0] * m[5]) * d,
+        c2 * d, (m[1] * m[6] - m[0] * m[7]) * d, (m[0] * m[4] - m[1] * m[3]) * d,
+    ] }
+}
+
+/// Whether every entry is finite in both `f64` and `f32` (as [[mix_row]] uses it).
+pub fn Matrix.is_finite(a: Matrix) -> bool {
+    for i in 0..9 {
+        if !std.f32.is_finite(a.m[i].to_f32()) { return false }
+    }
+    true
+}
+
+/// Whether every entry is within `slack` of `b`'s.
+pub fn Matrix.near(a: Matrix, b: Matrix, slack: f64) -> bool {
+    for i in 0..9 {
+        // Written so that a NaN counts as far away.
+        if !(std.f64.abs(a.m[i] - b.m[i]) <= slack) { return false }
+    }
+    true
+}
+
+/// XYZ with unit luminance for a chromaticity.
+priv fn xyz_of(x: f64, y: f64) -> [f64; 3] { [x / y, 1.0, (1.0 - x - y) / y] }
+
+/// The matrix from linear RGB with these primaries (`rx ry gx gy bx by`) and white point to XYZ.
+priv fn rgb_to_xyz(xy: [f64; 6], white: [f64; 3]) -> Matrix {
+    let r = xyz_of(xy[0], xy[1])
+    let g = xyz_of(xy[2], xy[3])
+    let b = xyz_of(xy[4], xy[5])
+    let columns = Matrix.of([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]])
+    columns.times(Matrix.diagonal(columns.inverse().apply(white)))
+}
+
+priv const BRADFORD: Matrix = Matrix { m: [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, -0.0685, 1.0296] }
+
+/// Bradford adaptation from one white point to another.
+priv fn adapt(from: [f64; 3], to: [f64; 3]) -> Matrix {
+    let a = BRADFORD.apply(from)
+    let b = BRADFORD.apply(to)
+    BRADFORD.inverse().times(Matrix.diagonal([b[0] / a[0], b[1] / a[1], b[2] / a[2]])).times(BRADFORD)
+}
+
+priv const SRGB_XY: [f64; 6] = [0.64, 0.33, 0.3, 0.6, 0.15, 0.06]
+
+priv fn d65() -> [f64; 3] { xyz_of(0.3127, 0.329) }
+
+/// Applies `m` to every pixel of a planar row.
+priv fn mix_row(m: Matrix, mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    let k = [splat(0.0); 9]
+    for i in 0..9 { k[i] = splat(m.m[i].to_f32()) }
+    for i in 0..r.len() / LANES {
+        let at = i * LANES
+        let vr = load(r, at)
+        let vg = load(g, at)
+        let vb = load(b, at)
+        store(fma(k[0], vr, fma(k[1], vg, k[2] * vb)), mut r, at)
+        store(fma(k[3], vr, fma(k[4], vg, k[5] * vb)), mut g, at)
+        store(fma(k[6], vr, fma(k[7], vg, k[8] * vb)), mut b, at)
+    }
+}
+
+test "a matrix times its inverse is the identity" {
+    let m = rgb_to_xyz(SRGB_XY, d65())
+    assert m.times(m.inverse()).near(IDENTITY, 1.0e-12)
+}
+
+test "sRGB luminance weights come out of its primaries" {
+    let m = rgb_to_xyz(SRGB_XY, d65())
+    assert std.f64.abs(m.m[3] - 0.2126) < 1.0e-4
+    assert std.f64.abs(m.m[4] - 0.7152) < 1.0e-4
+    assert std.f64.abs(m.m[5] - 0.0722) < 1.0e-4
+}

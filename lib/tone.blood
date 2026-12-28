@@ -1,0 +1,315 @@
+/// Transfer curves: encoded samples to linear light, a row at a time.
+namespace lacra
+
+pub enum Tone {
+    Linear
+    Srgb
+    /// The sRGB curve as libjxl works it out, up to 2.5 millionths off. It goes on above 1, and is
+    /// mirrored below 0.
+    SrgbFloat
+    /// `x^2.4`, the BT.1886 display curve most video uses.
+    Bt1886
+    /// ST 2084, with 1.0 at 10,000 nits.
+    Pq
+    /// Hybrid log-gamma as scene light; [[hlg_display]] takes it to a 1000-nit display, using how
+    /// much red, green and blue add to luminance.
+    Hlg { priv samples: Vec<f32>, priv luminance: [f32; 3] }
+    /// Any other curve, sampled over `0..2` at [[TABLE_STEPS]] steps per unit.
+    Table { priv samples: Vec<f32> }
+    /// xvYCC, whose values run below zero: BT.1886 on `0..1` and BT.709 camera light outside.
+    Xvycc { priv samples: Vec<f32> }
+}
+
+priv const TABLE_STEPS: u64 = 16384
+
+/// The nits the metric takes SDR white to be.
+priv const SDR_WHITE: f64 = 255.0
+
+/// The nits at linear 1.0. PQ and HLG are the reference's own choices.
+pub fn Tone.peak(t: Tone) -> f64 {
+    match t {
+        .Pq => 10000.0
+        .Hlg { .. } => 1000.0
+        _ => SDR_WHITE
+    }
+}
+
+pub fn Tone.sampled(curve: f64 -> f64 from { curve }) -> Tone { .Table(samples_of({ v => curve(v) })) }
+
+/// Returns `.Srgb` when `curve` already matches sRGB on `0..=1` to `slack`, or a sampled table;
+/// `.None` if any table sample on `0..2` is non-finite.
+pub fn Tone.sampled_or_srgb(curve: f64 -> f64 from { curve }, slack: f64) -> Option<Tone> {
+    if curve_near_srgb({ v => curve(v) }, slack) { return .Some(.Srgb) }
+    let samples = samples_of({ v => curve(v) })
+    for s in samples { if !std.f32.is_finite(s) { return .None } }
+    .Some(.Table(samples))
+}
+
+priv fn curve_near_srgb(curve: f64 -> f64 from { curve }, slack: f64) -> bool {
+    for i in 0..=256 {
+        let v = i.to_f64() / 256.0
+        if !(std.f64.abs(curve(v).to_f32().to_f64() - srgb_exact(v)) <= slack) { return false }
+    }
+    true
+}
+
+pub fn Tone.xvycc() -> Tone {
+    .Xvycc(samples_of({ v => if v <= 1.0 { std.f64.pow(v, 2.4) } else { bt709_light(v) } }))
+}
+
+pub fn Tone.is_hdr(t: Tone) -> bool { t.peak() > SDR_WHITE }
+
+/// Signals above 1.0 are clipped there: the reference gets HDR from files that can't hold more.
+pub fn Tone.hlg(luminance: [f32; 3]) -> Tone { .Hlg { samples: samples_of({ v => hlg_scene(std.f64.min(v, 1.0)) }), luminance } }
+
+/// Scene light behind an HLG signal.
+priv fn hlg_scene(v: f64) -> f64 {
+    if v <= 0.5 { v * v / 3.0 } else { (std.f64.exp((v - 0.559_910_73) / 0.178_832_77) + 0.284_668_92) / 12.0 }
+}
+
+priv fn samples_of(curve: f64 -> f64 from { curve }) -> Vec<f32> {
+    [curve(i.to_f64() / TABLE_STEPS.to_f64()).to_f32() for i in 0..2 * TABLE_STEPS + 2]
+}
+
+/// Scene light behind a BT.709 camera signal.
+priv fn bt709_light(v: f64) -> f64 {
+    if v < 0.081_242_865 { v / 4.5 } else { std.f64.pow((v + 0.099_296_8) / 1.099_296_8, 1.0 / 0.45) }
+}
+
+/// `v^2.4` for `v` in `0..1.9`, as `even(u) + sqrt(u) * odd(u)` where `u = max(v, 0) = sqrt(u)^2`.
+/// Evaluating the even and odd terms in `u` overlaps with `vsqrtps` and halves serial latency.
+@inline(always)
+priv fn pow24(v: simd<f32, 8>) -> simd<f32, 8> {
+    let u = at_least_zero(v)
+    let t = std.simd.f32x8.sqrt(u)
+    let odd = fma(splat(0.008_828_925), u, splat(0.164_950_1))
+    let odd = fma(odd, u, splat(1.112_933_4))
+    let odd = fma(odd, u, splat(-0.007_414_431_3))
+    let odd = fma(odd, u, splat(-9.781_669e-6))
+    let even = fma(splat(-0.056_900_06), u, splat(-0.315_462_68))
+    let even = fma(even, u, splat(0.092_660_405))
+    let even = fma(even, u, splat(0.000_413_479_1))
+    let even = fma(even, u, splat(3.909_228e-8))
+    fma(odd, t, even)
+}
+
+/// ST 2084's curve on `0..1`, by the same polynomials in `v + v^2` as the reference's libjxl.
+@inline(always)
+priv fn pq(v: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.clamp(v, 0.0, 1.0)
+    let x = fma(v, v, v)
+    let p = fma(splat(0.550_034_9), x, splat(2.645_531_7))
+    let p = fma(p, x, splat(0.738_602_3))
+    let p = fma(p, x, splat(-0.006_235_531))
+    let p = fma(p, x, splat(0.000_262_975_66))
+    let q = fma(splat(2.677_187_7), x, splat(-33.907_887))
+    let q = fma(q, x, splat(174.364_67))
+    let q = fma(q, x, splat(-428.736_82))
+    let q = fma(q, x, splat(421.350_1))
+    p / q
+}
+
+/// `x^0.2` for positive finite lanes: a fifth of the bits taken from a constant is close to
+/// `x^-0.2`, and three Newton steps finish it.
+@inline(always)
+@overflow(wrap)
+priv fn fifth_root(x: simd<f32, 8>) -> simd<f32, 8> {
+    let bits = std.simd.i32x8.from_array(bits_of(x))
+    let guess = std.simd.i32x8.splat(0x4c2b_4000) - (bits >> std.simd.i32x8.splat(12)) * std.simd.i32x8.splat(819)
+    let r = floats_of(std.simd.i32x8.to_array(guess))
+    for _ in 0..3 {
+        let r2 = r * r
+        r = r * fma(splat(-0.2) * x, r2 * r2 * r, splat(1.2))
+    }
+    let r2 = r * r
+    x * (r2 * r2)
+}
+
+/// HLG's scene light to what a 1000-nit display shows: each pixel grows with its luminance to the
+/// power 0.2, which keeps its hue.
+priv fn hlg_display(luminance: [f32; 3], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    for i in 0..r.len() / LANES {
+        let at = i * LANES
+        let vr = load(r, at)
+        let vg = load(g, at)
+        let vb = load(b, at)
+        let y = fma(splat(luminance[0]), vr, fma(splat(luminance[1]), vg, splat(luminance[2]) * vb))
+        let gain = fifth_root(positive(y))
+        store(vr * gain, mut r, at)
+        store(vg * gain, mut g, at)
+        store(vb * gain, mut b, at)
+    }
+}
+
+/// Exact linear sRGB values for every 8-bit sample, 1 KiB in L1d.
+priv const SRGB_U8: [f32; 256] = [
+    0.0, 0.000303527, 0.000607054, 0.000910581, 0.001214108, 0.001517635, 0.001821162, 0.002124689,
+    0.002428216, 0.002731743, 0.00303527, 0.003346536, 0.003676507, 0.004024717, 0.004391442, 0.004776953,
+    0.005181517, 0.005605392, 0.006048833, 0.006512091, 0.00699541, 0.007499032, 0.008023193, 0.008568126,
+    0.009134059, 0.009721218, 0.010329823, 0.010960094, 0.011612245, 0.012286488, 0.012983033, 0.013702083,
+    0.014443844, 0.015208514, 0.015996294, 0.016807375, 0.017641954, 0.01850022, 0.019382361, 0.020288562,
+    0.02121901, 0.022173885, 0.023153367, 0.024157632, 0.025186859, 0.026241222, 0.027320892, 0.02842604,
+    0.029556835, 0.030713445, 0.031896032, 0.033104766, 0.034339808, 0.035601314, 0.036889449, 0.038204372,
+    0.039546236, 0.040915199, 0.042311411, 0.043735031, 0.045186203, 0.046665087, 0.048171826, 0.049706567,
+    0.051269457, 0.052860647, 0.054480277, 0.056128491, 0.05780543, 0.059511237, 0.061246052, 0.063010015,
+    0.064803265, 0.066625938, 0.068478167, 0.070360094, 0.072271854, 0.074213572, 0.076185383, 0.078187421,
+    0.08021982, 0.082282707, 0.084376208, 0.086500458, 0.088655584, 0.090841711, 0.093058966, 0.095307469,
+    0.097587347, 0.099898726, 0.102241732, 0.104616486, 0.107023105, 0.10946171, 0.111932427, 0.114435375,
+    0.116970666, 0.119538426, 0.122138776, 0.124771819, 0.127437681, 0.130136475, 0.13286832, 0.135633335,
+    0.138431609, 0.141263291, 0.144128472, 0.147027269, 0.149959788, 0.152926147, 0.155926466, 0.158960834,
+    0.162029371, 0.165132195, 0.168269396, 0.171441108, 0.174647406, 0.177888423, 0.18116425, 0.18447499,
+    0.187820777, 0.191201687, 0.194617838, 0.198069319, 0.20155625, 0.205078736, 0.208636865, 0.212230757,
+    0.215860501, 0.219526201, 0.223227963, 0.226965874, 0.230740055, 0.23455058, 0.238397568, 0.242281124,
+    0.246201321, 0.25015828, 0.254152089, 0.258182853, 0.262250662, 0.266355604, 0.270497799, 0.274677306,
+    0.278894275, 0.283148736, 0.287440836, 0.291770637, 0.296138257, 0.300543785, 0.304987311, 0.309468925,
+    0.313988715, 0.318546772, 0.323143214, 0.327778101, 0.332451522, 0.337163627, 0.341914415, 0.346704066,
+    0.351532608, 0.356400132, 0.361306787, 0.366252601, 0.371237695, 0.376262128, 0.38132602, 0.386429429,
+    0.391572475, 0.396755219, 0.401977777, 0.407240212, 0.412542611, 0.417885065, 0.423267663, 0.428690493,
+    0.434153646, 0.439657182, 0.445201188, 0.450785786, 0.456411034, 0.462076992, 0.467783809, 0.473531485,
+    0.479320168, 0.48514995, 0.491020858, 0.496932983, 0.502886474, 0.50888133, 0.514917672, 0.520995557,
+    0.527115107, 0.533276379, 0.539479494, 0.545724452, 0.55201143, 0.558340371, 0.564711511, 0.571124852,
+    0.577580452, 0.584078431, 0.590618849, 0.597201765, 0.603827357, 0.610495567, 0.617206573, 0.623960376,
+    0.630757153, 0.637596846, 0.644479692, 0.651405632, 0.658374846, 0.665387273, 0.672443151, 0.679542482,
+    0.686685324, 0.693871737, 0.701101899, 0.708375752, 0.715693474, 0.723055124, 0.730460763, 0.73791039,
+    0.745404184, 0.752942204, 0.760524511, 0.768151164, 0.775822222, 0.783537805, 0.791297913, 0.799102724,
+    0.806952238, 0.814846575, 0.822785735, 0.830769897, 0.838799, 0.846873224, 0.854992628, 0.863157213,
+    0.871367097, 0.8796224, 0.887923121, 0.896269381, 0.904661179, 0.913098633, 0.921581864, 0.930110872,
+    0.938685715, 0.947306514, 0.955973327, 0.964686275, 0.973445296, 0.982250571, 0.991102099, 1.0,
+]
+
+/// The sRGB curve on `0..1`, minimax degree-7 in `v` (no `sqrt`), evaluated via Estrin's scheme.
+@inline(always)
+priv fn srgb(v: simd<f32, 8>) -> simd<f32, 8> {
+    let v2 = v * v
+    let v4 = v2 * v2
+    let p01 = fma(splat(0.034_661_192), v, splat(0.000_870_231_7))
+    let p23 = fma(splat(0.804_493_37), v, splat(0.494_272_68))
+    let p45 = fma(splat(0.543_992_34), v, splat(-0.663_020_43))
+    let p67 = fma(splat(0.062_122_17), v, splat(-0.277_389_82))
+    let p = fma(v4, fma(v2, p67, p45), fma(v2, p23, p01))
+    std.simd.f32x8.select(v <= splat(0.04045), v * splat(0.077_399_38), p)
+}
+
+/// libjxl's sRGB curve. Unlike [[srgb]] it stays close above 1: 0.1% off at 2 and 0.7% at 3.
+@inline(always)
+priv fn srgb_float(x: simd<f32, 8>) -> simd<f32, 8> {
+    let v = std.simd.f32x8.abs(x)
+    let p = fma(splat(0.821_015_3), v, splat(0.796_156_5))
+    let p = fma(p, v, splat(0.162_482_032))
+    let p = fma(p, v, splat(0.010_436_376))
+    let p = fma(p, v, splat(0.000_220_024_83))
+    let q = fma(splat(0.006_521_209), v, splat(-0.055_124_985))
+    let q = fma(q, v, splat(0.498_752_83))
+    let q = fma(q, v, splat(1.076_976_5))
+    let q = fma(q, v, splat(0.263_184_7))
+    let light = std.simd.f32x8.select(v <= splat(0.04045), v * splat(0.077_399_38), p / q)
+    std.simd.f32x8.select(x < splat(0.0), -light, light)
+}
+
+/// [[srgb_float]] for every 8-bit sample.
+priv const SRGB_FLOAT_U8: [f32; 256] = srgb_float_u8()
+
+priv fn srgb_float_u8() -> [f32; 256] {
+    let out = [0.0f32; 256]
+    for i in 0..256 { out[i] = std.simd.f32x8.lane(srgb_float(splat(i.to_f32() * (1.0 / 255.0))), 0) }
+    out
+}
+
+/// Raises light, none of it negative, to the power 1 the way libjxl's colour library does: through
+/// a fast logarithm and exponent that lose up to 0.016%. The loss is the same in every octave, so a
+/// polynomial in the mantissa stands in for both.
+priv fn roughen(mut row: [f32]) {
+    for i in 0..row.len() / LANES {
+        let x = load(row, i * LANES)
+        let bits = std.simd.i32x8.from_array(bits_of(x))
+        let m = floats_of(std.simd.i32x8.to_array((bits & std.simd.i32x8.splat(0x7f_ffff)) | std.simd.i32x8.splat(0x3f00_0000)))
+        let loss = fma(splat(0.770_155_17), m, splat(-3.841_434_1))
+        let loss = fma(loss, m, splat(7.970_547_1))
+        let loss = fma(loss, m, splat(-8.766_045_3))
+        let loss = fma(loss, m, splat(5.367_022))
+        let loss = fma(loss, m, splat(-1.728_158_5))
+        let loss = fma(loss, m, splat(0.227_924_77))
+        store(fma(x, loss, x), mut row, i * LANES)
+    }
+}
+
+priv fn srgb_exact(v: f64) -> f64 {
+    if v <= 0.04045 { v / 12.92 } else { std.f64.pow((v + 0.055) / 1.055, 2.4) }
+}
+
+/// The sRGB curve for float samples, which can be outside the `0..1` that [[srgb]] is good for.
+/// It is mirrored below 0.
+priv fn srgb_wide(mut row: [f32]) {
+    for i in 0..row.len() / LANES {
+        let x = load(row, i * LANES)
+        store(srgb(x), mut row, i * LANES)
+        let raw = x.to_array()
+        for k in 0..LANES {
+            let v = raw[k].to_f64()
+            if v > 1.0 { row[i * LANES + k] = srgb_exact(v).to_f32() }
+            if v < 0.0 { row[i * LANES + k] = -srgb_exact(-v).to_f32() }
+        }
+    }
+}
+
+/// Linearizes a whole-vector row in place.
+pub fn Tone.apply(t: Tone, mut row: [f32]) {
+    match t {
+        .Linear => {}
+        .Srgb => for i in 0..row.len() / LANES { store(srgb(load(row, i * LANES)), mut row, i * LANES) }
+        .SrgbFloat => for i in 0..row.len() / LANES { store(srgb_float(load(row, i * LANES)), mut row, i * LANES) }
+        .Bt1886 => for i in 0..row.len() / LANES { store(pow24(load(row, i * LANES)), mut row, i * LANES) }
+        .Pq => for i in 0..row.len() / LANES { store(pq(load(row, i * LANES)), mut row, i * LANES) }
+        .Table { samples } | .Hlg { samples, .. } => for i in 0..row.len() { row[i] = sample(samples, row[i]) }
+        .Xvycc(samples) => for i in 0..row.len() {
+            row[i] = if row[i] < 0.0 { -bt709_light(-row[i].to_f64()).to_f32() } else { sample(samples, row[i]) }
+        }
+    }
+}
+
+@inline
+priv fn sample(samples: [f32], v: f32) -> f32 {
+    let at = std.f32.clamp(v, 0.0, 2.0) * TABLE_STEPS.to_f32()
+    let i = at.to_u64()
+    let low = samples[i]
+    low + (samples[i + 1] - low) * (at - i.to_f32())
+}
+
+/// Whether this curve matches sRGB to `slack` across `0..1`.
+pub fn Tone.near_srgb(t: Tone, slack: f64) -> bool {
+    match t {
+        .Srgb => true
+        .Table(samples) => curve_near_srgb({ v => sample(samples, v.to_f32()).to_f64() }, slack)
+        _ => false
+    }
+}
+
+test "the fast curves match their definitions" {
+    let worst: f64 = 0.0
+    for i in 0..=1023 {
+        let v = i.to_f64() / 1023.0
+        let x = splat(v.to_f32())
+        worst = std.f64.max(worst, std.f64.abs(std.simd.f32x8.lane(srgb(x), 0).to_f64() - srgb_exact(v)))
+        worst = std.f64.max(worst, std.f64.abs(std.simd.f32x8.lane(pow24(x), 0).to_f64() - std.f64.pow(v, 2.4)))
+    }
+    assert worst < 2.0e-6
+}
+
+test "float samples outside 0..1 follow the sRGB curve" {
+    let row = [-3.0f32, -0.5, -0.02, 0.0, 0.5, 1.0, 1.5, 4.0]
+    let was = row
+    srgb_wide(mut row)
+    for i in 0..8 {
+        let v = was[i].to_f64()
+        let want = if v < 0.0 { -srgb_exact(-v) } else { srgb_exact(v) }
+        assert std.f64.abs(row[i].to_f64() - want) < 2.0e-6
+    }
+}
+
+test "a sampled curve interpolates between its points" {
+    let t = Tone.sampled({ v => srgb_exact(v) })
+    assert t.near_srgb(1.0e-6)
+    assert !Tone.sampled({ v => v }).near_srgb(1.0e-3)
+}

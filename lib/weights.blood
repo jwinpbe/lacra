@@ -1,0 +1,101 @@
+/// Turns the per-scale error norms into one score.
+namespace lacra
+
+/// The scales the metric looks at, each half the size of the one before.
+priv const SCALES: u64 = 6
+priv const CHANNELS: u64 = 3
+
+/// Trained weights in channel, scale, norm order. Each row holds the 1-norm of the SSIM, ringing
+/// and blurring maps, then their 4-norm. Most are zero, and [[Need.of]] skips the maps behind them.
+priv const WEIGHTS: [f64; 108] = [
+    // X
+    0.0, 0.0007376606707406586, 0.0, 0.0, 0.0007793481682867309, 0.0,
+    0.0, 0.0004371155730107379, 0.0, 1.1041726426657346, 0.00066284834129271, 0.00015231632783718752,
+    0.0, 0.0016406437456599754, 0.0, 1.8422455520539298, 11.441172603757666, 0.0,
+    0.0007989109436015163, 0.000176816438078653, 0.0, 1.8787594979546387, 10.94906990605142, 0.0,
+    0.0007289346991508072, 0.9677937080626833, 0.0, 0.00014003424285435884, 0.9981766977854967, 0.00031949755934435053,
+    0.0004550992113792063, 0.0, 0.0, 0.0013648766163243398, 0.0, 0.0,
+    // Y
+    0.0, 0.0, 0.0, 7.466890328078848, 0.0, 17.445833984131262,
+    0.0006235601634041466, 0.0, 0.0, 6.683678146179332, 0.00037724407979611296, 1.027889937768264,
+    225.20515300849274, 0.0, 0.0, 19.213238186143016, 0.0011401524586618361, 0.001237755635509985,
+    176.39317598450694, 0.0, 0.0, 24.43300999870476, 0.28520802612117757, 0.0004485436923833408,
+    0.0, 0.0, 0.0, 34.77906344483772, 44.835625328877896, 0.0,
+    0.0, 0.0, 0.0, 0.0, 0.0, 0.0,
+    // B
+    0.0, 0.0008680556573291698, 0.0, 0.0, 0.0, 0.0,
+    0.0, 0.0005313191874358747, 0.0, 0.00016533814161379112, 0.0, 0.0,
+    0.0, 0.0, 0.0, 0.0004179171803251336, 0.0017290828234722833, 0.0,
+    0.0020827005846636437, 0.0, 0.0, 8.826982764996862, 23.19243343998926, 0.0,
+    95.1080498811086, 0.9863978034400682, 0.9834382792465353, 0.0012286405048278493, 171.2667255897307, 0.9807858872435379,
+    0.0, 0.0, 0.0, 0.0005130064588990679, 0.0, 0.00010854057858411537,
+]
+
+/// Where the weights of one channel at one scale start. The reference walks the table without
+/// gaps, so an image too small for all six scales shifts every channel after the first.
+priv fn weights_at(channel: u64, scale: u64, scales: u64) -> u64 { (channel * scales + scale) * 6 }
+
+/// Which error maps a channel contributes at one scale.
+@derive(Copy, Eq)
+priv struct Need { ssim: bool, edge: bool, only_d4_b4: bool, only_ring: bool }
+
+pub fn Need.of(channel: u64, scale: u64, scales: u64) -> Need {
+    let w = weights_at(channel, scale, scales)
+    let ssim = WEIGHTS[w] != 0.0 || WEIGHTS[w + 3] != 0.0
+    let edge = WEIGHTS[w + 1] != 0.0 || WEIGHTS[w + 2] != 0.0 || WEIGHTS[w + 4] != 0.0 || WEIGHTS[w + 5] != 0.0
+    Need {
+        ssim,
+        edge,
+        only_d4_b4: WEIGHTS[w] == 0.0 && WEIGHTS[w + 1] == 0.0 && WEIGHTS[w + 2] == 0.0 && WEIGHTS[w + 4] == 0.0
+            && WEIGHTS[w + 3] != 0.0 && WEIGHTS[w + 5] != 0.0,
+        only_ring: !ssim && edge && WEIGHTS[w + 2] == 0.0 && WEIGHTS[w + 5] == 0.0,
+    }
+}
+
+/// Sums over one channel's error maps, in the order the weights use: `d` for SSIM, ringing and
+/// blurring, then `d^4` for each.
+@derive(Copy)
+pub struct Norms { priv sums: [f64; 6] }
+
+priv const NO_ERROR: Norms = Norms { sums: [0.0; 6] }
+
+pub fn Norms.add(mut n: Norms, more: Norms) {
+    for i in 0..6 { n.sums[i] += more.sums[i] }
+}
+
+/// The weighted sum of one channel's norms over `pixels` pixels.
+pub fn Norms.weighed(n: Norms, pixels: u64, channel: u64, scale: u64, scales: u64) -> f64 {
+    let w = weights_at(channel, scale, scales)
+    let per_pixel = 1.0 / pixels.to_f64()
+    let total: f64 = 0.0
+    for i in 0..3 {
+        total += WEIGHTS[w + i] * (n.sums[i] * per_pixel)
+        total += WEIGHTS[w + 3 + i] * std.f64.sqrt(std.f64.sqrt(n.sums[3 + i] * per_pixel))
+    }
+    total
+}
+
+/// Maps the weighted error to the 0..100 quality scale, which has no lower bound.
+priv fn score_of(error: f64) -> f64 {
+    let e = error * 0.9562382616834844
+    let curved = 2.326765642916932 * e - 0.020884521182843837 * e * e + 6.248496625763138e-05 * e * e * e
+    if !std.f64.is_finite(curved) { return std.f64.NAN }
+    let score = if curved > 0.0 { 100.0 - 10.0 * std.f64.pow(curved, 0.6276336467831387) } else { 100.0 }
+    if std.f64.is_finite(score) { score } else { std.f64.NAN }
+}
+
+test "no error scores 100 and more error scores less" {
+    assert score_of(0.0) == 100.0
+    assert score_of(1.0) < 100.0
+    assert score_of(50.0) < score_of(10.0)
+    assert std.f64.is_nan(score_of(std.f64.NAN))
+    assert std.f64.is_nan(score_of(std.f64.INFINITY))
+    assert std.f64.is_nan(score_of(-std.f64.INFINITY))
+    assert std.f64.is_nan(score_of(1.0e120))
+}
+
+test "full-size chroma needs only the ringing map" {
+    assert Need.of(0, 0, 6) == Need { ssim: false, edge: true, only_d4_b4: false, only_ring: true }
+    assert Need.of(1, 0, 6) == Need { ssim: true, edge: true, only_d4_b4: true, only_ring: false }
+    assert Need.of(1, 5, 6) == Need { ssim: false, edge: false, only_d4_b4: false, only_ring: false }
+}

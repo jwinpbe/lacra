@@ -1,0 +1,61 @@
+namespace lacra
+
+test "streaming PNG handles zero-row tails, mixed formats, and damage on either side" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 33
+        let h: u64 = 260
+        let stride_rgb = w * 3 + 1
+        let stride_gray = w + 1
+        let raw_a: Vec<u8> = Vec.filled(stride_rgb * h, 0u8)
+        let raw_b: Vec<u8> = Vec.filled(stride_rgb * h, 0u8)
+        let raw_g: Vec<u8> = Vec.filled(stride_gray * h, 0u8)
+        for y in 0..h {
+            for x in 0..w {
+                let v = ((x * 7 + y * 13) & 255).to_u8()
+                raw_g[y * stride_gray + 1 + x] = v
+                for c in 0..3u64 {
+                    raw_a[y * stride_rgb + 1 + x * 3 + c] = v
+                    raw_b[y * stride_rgb + 1 + x * 3 + c] = ((v.to_u64() + 9 + c) & 255).to_u8()
+                }
+            }
+        }
+        let z_a = std.compress.deflate.deflate_zlib(raw_a)
+        let z_b = std.compress.deflate.deflate_zlib(raw_b)
+        let z_g = std.compress.deflate.deflate_zlib(raw_g)
+        // Stored-block stream whose block size exceeds chunk 0 (regression for ring_flush overflow).
+        let stored: Vec<u8> = [0x78u8, 0x01u8]
+        let pos: u64 = 0
+        while pos < raw_a.len() {
+            let take = std.num.min(raw_a.len() - pos, 65_535u64)
+            stored.push(if pos + take == raw_a.len() { 1u8 } else { 0u8 })
+            stored.push((take & 255u64).to_u8()); stored.push((take >> 8u64).to_u8())
+            let nlen = take ^ 0xffffu64
+            stored.push((nlen & 255u64).to_u8()); stored.push((nlen >> 8u64).to_u8())
+            stored.push_bytes(raw_a.view_of()[pos..pos + take])
+            pos += take
+        }
+        stored.push_u32_le(std.compress.deflate.adler32_from(1u32, raw_a.view_of()).swap_bytes())
+        // Too-long stream (expected + 1 bytes): must fail promptly instead of looping.
+        let extra = raw_b.clone(); extra.push(0u8)
+        let z_long = std.compress.deflate.deflate_zlib(extra)
+        let p = Profile.uniform(.Srgb)
+        assert score_png_streaming(w, h, .Rgb8, z_a, p, .Rgb8, z_a, p, 4) is .Ok(s) && s == 100.0
+        assert score_png_streaming(w, h, .Rgb8, stored, p, .Rgb8, z_a, p, 4) is .Ok(s) && s == 100.0
+        assert score_png_streaming(w, h, .Gray8, z_g, p, .Rgb8, z_a, p, 4) is .Ok(s) && s == 100.0
+        let diff = score_png_streaming(w, h, .Rgb8, z_a, p, .Rgb8, z_b, p, 4)
+        raw_a.push_bytes(TAIL); raw_b.push_bytes(TAIL)
+        let ref_score = compare(Duo {
+            a: Picture { w, h, layout: .Rgb8, data: move raw_a, first: 1, stride: stride_rgb, profile: Profile.uniform(.Srgb) },
+            b: Picture { w, h, layout: .Rgb8, data: move raw_b, first: 1, stride: stride_rgb, profile: Profile.uniform(.Srgb) },
+            background: .None,
+        }, 4, .Some(stream_grid(w, h, stride_rgb, stride_rgb)))
+        assert diff is .Ok(s) && s == ref_score
+        let bad = z_b.clone()
+        let last = bad.len() - 1
+        bad[last] ^= 1u8
+        assert score_png_streaming(w, h, .Rgb8, z_a, p, .Rgb8, bad, p, 4) is .Err(2)
+        assert score_png_streaming(w, h, .Rgb8, bad, p, .Rgb8, z_a, p, 4) is .Err(1)
+        assert score_png_streaming(w, h, .Rgb8, bad, p, .Rgb8, bad, p, 4) is .Err(_)
+        assert score_png_streaming(w, h, .Rgb8, z_a, p, .Rgb8, z_long, p, 4) is .Err(2)
+    }
+}

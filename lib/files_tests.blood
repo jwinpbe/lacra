@@ -1,0 +1,23 @@
+namespace lacra
+
+priv fn test_prepped(data: [u8]) -> Prepped fails { BadPicture } {
+    let (r, tags) = read_non_png(data)?
+    .Ready {
+        pic: Picture { w: r.w, h: r.h, layout: r.layout, data: r.data, first: r.first, stride: r.stride, profile: Profile.uniform(.Srgb) },
+        turn: tags.turn,
+    }
+}
+
+test "orient_pair turns JPEGs only when their EXIF orientations disagree" {
+    provide { std.tasks.PoolTasks } {
+        let pixels: Vec<u8> = [(if i % 4 == 3 || i / 4 % 16 < 8 { 255u8 } else { 0u8 }) for i in 0..16 * 8 * 4u64]
+        let jpg = image.jpeg_encode(image.Image { w: 16, h: 8, pixels }, 95)?
+        let rot = oriented(jpg.view_of(), 6)
+        let (sa, _, shared) = orient_pair("a", test_prepped(rot.view_of())?, "b", test_prepped(rot.view_of())?)?
+        assert shared == .Some(6u8)
+        assert sa is .Ready { pic, .. } && pic.w == 16 && pic.h == 8
+        let (_, db, shared2) = orient_pair("a", test_prepped(jpg.view_of())?, "b", test_prepped(rot.view_of())?)?
+        assert shared2 is .None
+        assert db is .Ready { pic, .. } && pic.w == 8 && pic.h == 16 && pic.data[0] > 200 && pic.data[15 * 8 * 4] < 55
+    }
+}

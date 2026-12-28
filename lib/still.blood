@@ -1,0 +1,188 @@
+/// Comparing two still pictures.
+namespace lacra
+
+/// Why two pictures can't be compared.
+@derive(Eq, Show)
+pub enum Mismatch {
+    /// A buffer isn't as long as its size and layout say.
+    Size
+    /// They differ in size. Each is a width and a height, as compared.
+    Sizes { original: (u64, u64), copy: (u64, u64) }
+    /// Under 8 pixels wide or high.
+    TooSmall
+    /// A `.Float` buffer contains NaN or infinity.
+    NotFinite
+}
+
+priv fn same_size(original: (u64, u64), copy: (u64, u64)) fails { Mismatch } {
+    if original != copy { fail .Sizes { original, copy } }
+}
+
+/// The grays that transparent pictures are blended onto; the worse score counts.
+priv const DARK: f32 = 0.1
+priv const BRIGHT: f32 = 0.9
+
+/// `streamed` gives a pair of PNGs the bits it gets from [[score_png_streaming]].
+priv fn score_pictures(a: Picture, b: Picture, workers: u64, streamed: bool = false) -> f64 needs { std.tasks.Tasks } fails { Mismatch } {
+    same_size((a.w, a.h), (b.w, b.h))?
+    if a.w < 8 || a.h < 8 { fail .TooSmall }
+    if !a.see_through() && !b.see_through() {
+        let grid: Option<Grid> = if streamed { .Some(stream_grid(a.w, a.h, a.stride, b.stride)) } else { .None }
+        return compare(Duo { a, b, background: .None }, workers, grid)
+    }
+    let duo = Duo { a, b, background: .Some(DARK) }
+    let dark = compare(duo, workers)
+    duo.background = .Some(BRIGHT)
+    std.f64.min(dark, compare(duo, workers))
+}
+
+/// Scores two pictures already in memory, from 100 for identical down, on every thread the caller's
+/// pool has. Both hold `h` rows of `w` pixels in one [[Layout]] with no gaps, `w * h` pixels in all.
+/// Integer samples are read as sRGB. Float samples are linear sRGB and must be finite.
+pub fn score_pixels(original: [u8], distorted: [u8], w: u64, h: u64, layout: Layout) -> f64
+    needs { std.tasks.Tasks }
+    fails { Mismatch }
+{
+    if w < 8 || h < 8 { fail .TooSmall }
+    score_pictures(Picture.new(original, w, h, layout)?, Picture.new(distorted, w, h, layout)?, std.tasks.Tasks.width())?
+}
+
+/// Copies `w * h` tightly packed pixels into a picture; integer samples are sRGB and `.Float` samples must be finite linear sRGB.
+pub fn Picture.new(pixels: [u8], w: u64, h: u64, layout: Layout) -> Picture fails { Mismatch } {
+    let step = layout.pixel_bytes()
+    // Dividing first keeps a size nothing could hold from overflowing.
+    if h == 0 || pixels.len() / step / h != w || pixels.len() != w * h * step { fail .Size }
+    if layout is .Float {
+        for i in 0..pixels.len() / 4 {
+            if !std.f32.is_finite(std.f32.from_bits(std.bytes.load_u32_le(pixels, i * 4))) { fail .NotFinite }
+        }
+    }
+    let data: Vec<u8> = Vec.with_capacity(pixels.len() + SLACK)
+    data.push_bytes(pixels)
+    data.push_bytes(TAIL)
+    let tone: Tone = if layout is .Float { .Linear } else { .Srgb }
+    Picture { w, h, layout, data, first: 0, stride: w * step, profile: Profile.uniform(move tone) }
+}
+
+/// Scores two picture files, from 100 for identical down. `managed` follows embedded colour
+/// profiles; without it every file is read as sRGB. A profile that can't be used draws a warning on
+/// standard error, and JPEG XL and AVIF go through `ffmpeg`.
+///
+/// Both load at once. Opaque PNG pairs tall enough to stream run inflate, unfilter and scale 0+1
+/// scoring overlapped in bands across the worker pool.
+pub fn score_files(original: str, distorted: str, managed: bool = true) -> f64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch }
+{
+    let workers = cores()
+    let (pre_a, pre_b) = all { prep_picture(original, managed, workers)?, prep_picture(distorted, managed, workers)? }
+    let (pre_a, pre_b, _) = orient_pair(original, move pre_a, distorted, move pre_b)?
+    warn_if_mixed(original, Prepped.is_hdr(pre_a), distorted, Prepped.is_hdr(pre_b))
+    match move pre_a {
+        .StreamPng { data: data_a, parsed: pa, layout: la, profile: prof_a } => match move pre_b {
+            .StreamPng { data: data_b, parsed: pb, layout: lb, profile: prof_b } => {
+                same_size((pa.header.w, pa.header.h), (pb.header.w, pb.header.h))?
+                let za = data_a.view_of()[pa.z_start..pa.z_end]
+                let zb = data_b.view_of()[pb.z_start..pb.z_end]
+                match score_png_streaming(pa.header.w, pa.header.h, la, za, prof_a, lb, zb, prof_b, workers) {
+                    .Ok(score) => score
+                    .Err(side) => fail Unreadable { path: if side == 1 { original.clone() } else { distorted.clone() }, why: .Damaged }
+                }
+            }
+            .Ready { pic: b, .. } => {
+                let a = finish_prepped(original, .StreamPng { data: move data_a, parsed: move pa, layout: la, profile: move prof_a })?
+                score_pictures(a, b, workers)?
+            }
+        }
+        .Ready { pic: a, .. } => {
+            let b = finish_prepped(distorted, move pre_b)?
+            score_pictures(a, b, workers)?
+        }
+    }
+}
+
+/// An original file opened once, to score any number of copies against.
+pub struct Master {
+    priv original: Opened,
+    /// `original` turned by its note, once a copy with another note has needed it.
+    priv upright: Option<Picture>,
+    priv managed: bool,
+    priv workers: u64,
+}
+
+/// A picture file ready to score.
+pub struct Opened {
+    priv path: str,
+    priv picture: Picture,
+    /// The EXIF orientation of its file.
+    priv turn: Option<u8>,
+    /// Whether [[score_files]] would stream it next to another such PNG.
+    priv streams: bool,
+}
+
+priv fn open_picture(path: str, managed: bool, workers: u64) -> Opened
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable }
+{
+    let prepped = prep_picture(path, managed, workers)?
+    let streams = prepped is .StreamPng { .. }
+    let turn = Prepped.turn(prepped)
+    Opened { path: path.clone(), picture: finish_prepped(path, move prepped)?, turn, streams }
+}
+
+/// Opens what [[score_files]] reads, in the same way.
+pub fn Master.open(path: str, managed: bool = true) -> Master
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch }
+{
+    let workers = cores()
+    let original = open_picture(path, managed, workers)?
+    if original.picture.w < 8 || original.picture.h < 8 { fail .TooSmall }
+    Master { original, upright: .None, managed, workers }
+}
+
+/// Opens a copy, turned upright if its note isn't the original's. Threads can share `m` to open
+/// several at once.
+pub fn Master.load(m: Master, copy: str) -> Opened
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Mismatch }
+{
+    let opened = open_picture(copy, m.managed, m.workers)?
+    let same = opened.turn == m.original.turn
+    if !same && opened.turn is .Some(t) { opened.picture = turn_picture(opened.picture, t) }
+    same_size(shown_size(m.original.picture.w, m.original.picture.h, if same { .None } else { m.original.turn }), (opened.picture.w, opened.picture.h))?
+    opened
+}
+
+/// Scores an opened copy, producing the same result as [[score_files]].
+pub fn Master.score(mut m: Master, move copy: Opened) -> f64 needs { std.sys.Stdio, std.tasks.Tasks } fails { Mismatch } {
+    let Opened { path, picture, turn, streams } = copy
+    warn_if_mixed(m.original.path, Profile.is_hdr(m.original.picture.profile), path, Profile.is_hdr(picture.profile))
+    if turn != m.original.turn && m.original.turn is .Some(t) {
+        if m.upright is .None { m.upright = .Some(turn_picture(m.original.picture, t)) }
+        if m.upright is .Some(original) { return score_pictures(original, picture, m.workers)? }
+    }
+    score_pictures(m.original.picture, picture, m.workers, streams && turn == m.original.turn && m.original.streams)?
+}
+
+/// A prepared original image for scoring multiple copies without repeating the original's work.
+pub struct Reference {
+    priv original: Picture,
+    /// Empty when the original is see-through, and copies take the ordinary path.
+    priv levels: Vec<Level>,
+}
+
+/// Precomputes the original's pyramid once. Both dimensions must be at least 8 pixels.
+pub fn Reference.new(move original: Picture) -> Reference fails { Mismatch } {
+    if original.w < 8 || original.h < 8 { fail .TooSmall }
+    let levels: Vec<Level> = if original.see_through() { [] } else { level_pyramid(original) }
+    Reference { original, levels }
+}
+
+/// The score of `copy` on the calling thread, the same as scoring the pair. Threads can share `r`,
+/// each with its own `ws`.
+pub fn Reference.score(r: Reference, move copy: Picture, mut ws: MetricWorkspace) -> f64 needs { std.tasks.Tasks } fails { Mismatch } {
+    same_size((r.original.w, r.original.h), (copy.w, copy.h))?
+    if r.levels.is_empty() || copy.see_through() { return score_pictures(r.original, copy, 1)? }
+    compare_serial(copy, r.levels, mut ws)
+}

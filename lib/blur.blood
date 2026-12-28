@@ -1,0 +1,192 @@
+/// The metric's Gaussian blur (sigma 1.5) as a direct nine-tap filter.
+///
+/// Both reference programs run Charalampidis's recursive filter with three truncated cosines. With
+/// radius 5 its impulse response is exactly zero past four pixels, so nine symmetric taps give the
+/// same result, without the recursion's rounding drift and with no dependency between pixels.
+/// Pixels outside the image count as zero, which is [[OUTSIDE]] in the planes this gets.
+namespace lacra
+
+/// How far a tap reaches from the pixel it lands on.
+priv const REACH: u64 = 4
+/// [[OUTSIDE]] floats before and after each padded row, one vector on each side.
+priv const PAD: u64 = 8
+/// Rows kept in each sliding window so two neighbouring output rows (10 input rows) can be
+/// vertically blurred together without extra loads.
+priv const TAPS: u64 = 10
+
+priv const TAP0: f32 = 0.264_621_1
+priv const TAP1: f32 = 0.212_928_6
+priv const TAP2: f32 = 0.109_335_37
+priv const TAP3: f32 = 0.036_011_115
+priv const TAP4: f32 = 0.009_414_367_8
+
+/// The taps add up to exactly 1. In this order 97% of flat areas come out as the pixel itself. Adding
+/// from the middle outwards, 31% were off by a last digit, the same one in every pixel of a plain
+/// background, which moved the score.
+@inline(always)
+priv fn weigh(
+    mid: simd<f32, 8>, one: simd<f32, 8>, two: simd<f32, 8>, three: simd<f32, 8>, four: simd<f32, 8>,
+) -> simd<f32, 8> {
+    fma(one, splat(TAP1), fma(mid, splat(TAP0), fma(two, splat(TAP2), fma(three, splat(TAP3), four * splat(TAP4)))))
+}
+
+/// Concatenates the upper half of `a` with the lower half of `b` (shift by 4 lanes).
+@inline(always)
+priv fn rot_half(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.to_array(a)
+    let y = std.simd.f32x8.to_array(b)
+    std.simd.f32x8.from_array([x[4], x[5], x[6], x[7], y[0], y[1], y[2], y[3]])
+}
+
+@inline(always)
+priv fn sh1(lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let l = std.simd.f32x8.to_array(lo)
+    let h = std.simd.f32x8.to_array(hi)
+    std.simd.f32x8.from_array([l[1], l[2], l[3], h[0], l[5], l[6], l[7], h[4]])
+}
+
+@inline(always)
+priv fn sh2(lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let l = std.simd.f32x8.to_array(lo)
+    let h = std.simd.f32x8.to_array(hi)
+    std.simd.f32x8.from_array([l[2], l[3], h[0], h[1], l[6], l[7], h[4], h[5]])
+}
+
+@inline(always)
+priv fn sh3(lo: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    let l = std.simd.f32x8.to_array(lo)
+    let h = std.simd.f32x8.to_array(hi)
+    std.simd.f32x8.from_array([l[3], h[0], h[1], h[2], l[7], h[4], h[5], h[6]])
+}
+
+/// Nine-tap horizontal blur of `cur` from register neighbours `lo` (shifted -4) and `hi` (+4).
+@inline(always)
+priv fn across_reg(lo: simd<f32, 8>, cur: simd<f32, 8>, hi: simd<f32, 8>) -> simd<f32, 8> {
+    weigh(
+        cur,
+        sh3(lo, cur) + sh1(cur, hi),
+        sh2(lo, cur) + sh2(cur, hi),
+        sh1(lo, cur) + sh3(cur, hi),
+        lo + hi,
+    )
+}
+
+/// Nine consecutive blurred rows of one signal, a vector per element.
+@derive(Copy)
+pub struct Taps {
+    priv a4: [simd<f32, 8>], priv a3: [simd<f32, 8>], priv a2: [simd<f32, 8>], priv a1: [simd<f32, 8>],
+    priv mid: [simd<f32, 8>],
+    priv b1: [simd<f32, 8>], priv b2: [simd<f32, 8>], priv b3: [simd<f32, 8>], priv b4: [simd<f32, 8>],
+}
+
+/// The same rows cut to `n` vectors. Kernels cut every row to one shared length before their loop,
+/// which leaves no bounds check inside it.
+@inline(always)
+pub fn Taps.cut(t: Taps, n: u64) -> Taps {
+    Taps {
+        a4: t.a4[0..n], a3: t.a3[0..n], a2: t.a2[0..n], a1: t.a1[0..n],
+        mid: t.mid[0..n],
+        b1: t.b1[0..n], b2: t.b2[0..n], b3: t.b3[0..n], b4: t.b4[0..n],
+    }
+}
+
+/// The vertical pass at vector `i`.
+@inline(always)
+priv fn down(t: Taps, i: u64) -> simd<f32, 8> {
+    weigh(t.mid[i], t.a1[i] + t.b1[i], t.a2[i] + t.b2[i], t.a3[i] + t.b3[i], t.a4[i] + t.b4[i])
+}
+
+/// Ten consecutive blurred rows for two adjacent output rows (`r4` and `r5`).
+@derive(Copy)
+pub struct Taps10 {
+    priv r0: [simd<f32, 8>], priv r1: [simd<f32, 8>], priv r2: [simd<f32, 8>], priv r3: [simd<f32, 8>], priv r4: [simd<f32, 8>],
+    priv r5: [simd<f32, 8>], priv r6: [simd<f32, 8>], priv r7: [simd<f32, 8>], priv r8: [simd<f32, 8>], priv r9: [simd<f32, 8>],
+}
+
+@inline(always)
+pub fn Taps10.cut(t: Taps10, n: u64) -> Taps10 {
+    Taps10 {
+        r0: t.r0[0..n], r1: t.r1[0..n], r2: t.r2[0..n], r3: t.r3[0..n], r4: t.r4[0..n],
+        r5: t.r5[0..n], r6: t.r6[0..n], r7: t.r7[0..n], r8: t.r8[0..n], r9: t.r9[0..n],
+    }
+}
+
+/// Vertical blur of two adjacent rows at once from 10 shared loads (5 loads per row instead of 9).
+@inline(always)
+priv fn down_pair(t: Taps10, i: u64) -> (simd<f32, 8>, simd<f32, 8>) {
+    // [[weigh]], written out so each row is loaded just before its first use.
+    let v1 = t.r1[i]
+    let v8 = t.r8[i]
+    let a0 = (t.r0[i] + v8) * splat(TAP4)
+    let a1 = (v1 + t.r9[i]) * splat(TAP4)
+    let v2 = t.r2[i]
+    let v7 = t.r7[i]
+    let a0 = fma(v1 + v7, splat(TAP3), a0)
+    let a1 = fma(v2 + v8, splat(TAP3), a1)
+    let v3 = t.r3[i]
+    let v6 = t.r6[i]
+    let a0 = fma(v2 + v6, splat(TAP2), a0)
+    let a1 = fma(v3 + v7, splat(TAP2), a1)
+    let m0 = t.r4[i]
+    let m1 = t.r5[i]
+    let a0 = fma(m0, splat(TAP0), a0)
+    let a1 = fma(m1, splat(TAP0), a1)
+    (fma(v3 + m1, splat(TAP1), a0), fma(m0 + v6, splat(TAP1), a1))
+}
+
+/// Row storage for a sliding window of [[TAPS]] rows of pixels or blurred moments.
+pub struct Window<T> { priv rows: Vec<T>, priv stride: u64 }
+
+pub fn Window.new<T>(stride: u64, move blank: T) -> Window<T> { Window { rows: Vec.filled(stride * TAPS, move blank), stride } }
+
+/// Resizes `w` only when it needs more room, avoiding reallocation across blocks and frames.
+pub fn Window.reset<T: std.Copy>(mut w: Window<T>, stride: u64, blank: T) {
+    let need = stride * TAPS
+    if w.rows.len() < need { w.rows = Vec.filled(need, move blank) }
+    w.stride = stride
+}
+
+@inline
+pub fn Window.row<T>(w: Window<T>, y: u64) -> [T] {
+    let at = (y % TAPS) * w.stride
+    w.rows[at..at + w.stride]
+}
+
+@inline
+pub fn Window.row_mut<T>(mut w: Window<T>, y: u64) -> [T] {
+    let at = (y % TAPS) * w.stride
+    w.rows.slice_mut(at, at + w.stride)
+}
+
+@inline
+pub fn Window.row_mut_len<T>(mut w: Window<T>, y: u64, n: u64) -> [T] {
+    let at = (y % TAPS) * w.stride
+    w.rows.slice_mut(at, at + n)
+}
+
+/// Overwrites row `y` with `blank` from element `at` on.
+@inline
+pub fn Window.clear_from<T: std.Copy>(mut w: Window<T>, y: u64, at: u64, blank: T) {
+    let start = (y % TAPS) * w.stride
+    let rest = w.rows.slice_mut(start + at, start + w.stride)
+    rest.fill(blank)
+}
+
+/// The rows around `y`, which counts from [[REACH]] so the first ones are above the image.
+@inline
+pub fn Window.taps(w: Window<simd<f32, 8>>, y: u64) -> Taps {
+    Taps {
+        a4: w.row(y - 4), a3: w.row(y - 3), a2: w.row(y - 2), a1: w.row(y - 1),
+        mid: w.row(y),
+        b1: w.row(y + 1), b2: w.row(y + 2), b3: w.row(y + 3), b4: w.row(y + 4),
+    }
+}
+
+/// The ten rows around `y` and `y + 1` together.
+@inline
+pub fn Window.taps10(w: Window<simd<f32, 8>>, y: u64) -> Taps10 {
+    Taps10 {
+        r0: w.row(y - 4), r1: w.row(y - 3), r2: w.row(y - 2), r3: w.row(y - 1), r4: w.row(y),
+        r5: w.row(y + 1), r6: w.row(y + 2), r7: w.row(y + 3), r8: w.row(y + 4), r9: w.row(y + 5),
+    }
+}

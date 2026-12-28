@@ -1,0 +1,30 @@
+namespace lacra
+
+test "a PNG row with filter byte 5 is refused as damaged" {
+    provide { std.tasks.PoolTasks } {
+        let raw = [5u8, 0, 0, 0]
+        let png: Vec<u8> = []
+        png.push_bytes(SIGNATURE)
+        chunk(mut png, "IHDR", b"\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+        chunk(mut png, "IDAT", std.compress.deflate.deflate_zlib(raw).view_of())
+        chunk(mut png, "IEND", [])
+        assert (try read_png(move png)) is .Err(.Damaged)
+    }
+}
+
+test "four-row RGB16 Paeth matches individual rows across a Sub restart" {
+    provide { std.tasks.PoolTasks } {
+        let stride: u64 = 6 * 37 + 1
+        let raw = Vec.filled(stride * 11, 0u8)
+        for i in 0..raw.len() { raw[i] = ((i * i + 37 * i) >> 3).to_u8() }
+        for y in 0..11 { raw[y * stride] = if y == 0 || y == 6 { 1 } else { 4 } }
+        let expected = raw.clone()
+        for y in 0..11 {
+            let at = y * stride
+            let filter = expected[at]
+            unfilter_row(mut expected, filter, at + 1, stride, stride - 1, 6, y == 0)
+        }
+        unfilter_halves(mut raw, stride, 11, 6)
+        assert raw == expected
+    }
+}

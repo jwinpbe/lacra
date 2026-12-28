@@ -1,0 +1,505 @@
+/// Finding the smallest JPEG of a picture that still scores well enough.
+///
+/// The answer is always a JPEG that was scored and passed. That it is the smallest is not proven,
+/// because a higher quality can score lower: new rounding in the quantisation tables can cost 11
+/// points around quality 25, and about 2 points or less above quality 30. So the search closes in on a
+/// failing quality right below a passing one, then tries the [[WINDOW]] qualities under it. A
+/// passing quality further below that boundary is missed.
+///
+/// The number of threads never changes the answer: the search takes the steps one thread would, and
+/// the others only score ahead the qualities it is likely to want next.
+namespace lacra
+
+/// The smallest JPEG found.
+pub struct Fit {
+    jpeg: Vec<u8>,
+    quality: u32,
+    /// 4:2:0 chroma, else 4:4:4.
+    subsampled: bool,
+    score: f64,
+    /// JPEGs the search looked at. One already larger than the best so far counts, though it needs no
+    /// score.
+    tries: u64,
+}
+
+/// Neither chroma layout reaches the target at any quality tried, 100 included.
+pub struct Short {
+    /// The highest score reached.
+    score: f64,
+    tries: u64,
+}
+
+/// A picture file whose colours can't be turned into sRGB, which is what an untagged JPEG means.
+pub struct Unconvertible { path: str, why: str }
+
+/// How far under the boundary a passing quality is looked for.
+priv const WINDOW: u32 = 3
+
+/// The most qualities scored at once. More hardly shortens a search and mostly scores qualities it
+/// had no use for.
+priv const AT_ONCE: u64 = 8
+
+/// A prepared 8-bit sRGB original for encoding and scoring JPEG candidates. Transparent pixels are
+/// flattened onto white; safe to share across threads.
+pub struct Original {
+    priv reference: Reference,
+    /// What gets encoded: 8-bit sRGB RGBA.
+    priv source: image.Image,
+}
+
+/// Prepares `w * h` pixels of 8-bit sRGB RGBA.
+pub fn Original.new(rgba: [u8], w: u64, h: u64) -> Original fails { Mismatch, image.Error } {
+    if w < 8 || h < 8 { fail .TooSmall }
+    // Dividing first keeps a size nothing could hold from overflowing.
+    if rgba.len() / 4 / h != w || rgba.len() != w * h * 4 { fail .Size }
+    if w > std.u32.MAX.to_u64() || h > std.u32.MAX.to_u64() { fail image.Error.Unsupported }
+    let source = image.flatten_rgba(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: rgba.to_vec() }, 0x00ff_ffff)?
+    Original { reference: Reference.new(rgba_picture(source))?, source }
+}
+
+/// One JPEG of an [[Original]].
+pub struct Attempt {
+    jpeg: Vec<u8>,
+    /// `.None` when the file was too big to be worth scoring.
+    score: Option<f64>,
+}
+
+/// Encodes at `quality`, 1 to 100, with 4:2:0 chroma when `subsampled` and 4:4:4 otherwise, and
+/// scores what a decoder reads back, on the calling thread. A file of `under` bytes or more isn't
+/// scored. Each thread brings its own `ws` and can keep it between tries.
+pub fn Original.attempt(o: Original, quality: u32, subsampled: bool, mut ws: MetricWorkspace, under: u64 = std.u64.MAX) -> Attempt
+    needs { std.tasks.Tasks }
+    fails { image.Error }
+{
+    let jpeg = if subsampled { image.jpeg_encode_420(o.source, quality)? } else { image.jpeg_encode(o.source, quality)? }
+    if jpeg.len() >= under { return Attempt { jpeg, score: .None } }
+    let raster = read_any(jpeg) catch { _ => fail image.Error.Malformed }
+    let Raster { w, h, layout, data, first, stride } = raster
+    let copy = Picture { w, h, layout, data, first, stride, profile: Profile.uniform(.Srgb) }
+    let score = Reference.score(o.reference, move copy, mut ws) catch { _ => fail image.Error.Malformed }
+    Attempt { jpeg, score: .Some(score) }
+}
+
+/// Finds the smallest 4:2:0 or 4:4:4 JPEG of `rgba` scoring at least `at_least`. Expects packed
+/// 8-bit sRGB RGBA (`w * h * 4` bytes).
+pub fn fit_pixels(rgba: [u8], w: u64, h: u64, at_least: f64) -> Fit
+    needs { std.tasks.Tasks }
+    fails { Mismatch, Short, image.Error }
+{
+    search(Original.new(rgba, w, h)?, at_least)?
+}
+
+/// Fits a picture file, keeping its EXIF orientation. Colours in another space are converted to
+/// sRGB, and the score is against the original as `lacra` would read it.
+pub fn fit_file(path: str, at_least: f64) -> (Fit, u64, bool)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable, Unconvertible, Mismatch, Short, image.Error }
+{
+    if is_video(path) == .Some(true) { fail Unreadable { path: path.clone(), why: .Video } }
+    let data = std.sys.Fs.read(path)?
+    let size = data.len()
+    let is_jpeg = data.view_of().starts_with(b"\xff\xd8")
+    if is_jxl(data) || is_avif(data) { data = png_from_ffmpeg(path, data)? }
+    let (raster, tags) = read_picture(move data) catch { why => fail Unreadable { path: path.clone(), why } }
+    let Raster { w, h, layout, data: samples, first, stride } = raster
+    let gray = layout is .Gray8 | .Gray16 | .GrayAlpha8 | .GrayAlpha16
+    let .Some(profile) = profile_of(tags, gray) else {
+        fail Unconvertible { path: path.clone(), why: "embedded colour profile is unsupported" }
+    }
+    if Profile.is_hdr(profile) { fail Unconvertible { path: path.clone(), why: "HDR input cannot be saved as an 8-bit sRGB JPEG" } }
+    let original = Picture { w, h, layout, data: samples, first, stride, profile }
+    if w < 8 || h < 8 { fail .TooSmall }
+    let source = srgb_rgba8(original)
+    // Transparency has to be blended away before there is anything a JPEG can be compared with.
+    let fit = if original.see_through() {
+        fit_pixels(source.pixels, w, h, at_least)?
+    } else {
+        search(Original { reference: Reference.new(move original)?, source }, at_least)?
+    }
+    if tags.turn is .Some(turn) { fit.jpeg = oriented(fit.jpeg, turn) }
+    (move fit, size, is_jpeg)
+}
+
+/// The bytes of a picture file as 8-bit sRGB RGBA, turned the way browsers show it, for programs
+/// that have no pixels of their own to score.
+pub fn read_srgb(move data: Vec<u8>) -> image.Image needs { std.tasks.Tasks } fails { BadPicture } {
+    let is_webp = data.view_of().starts_with(b"RIFF")
+    let (raster, tags) = read_picture(move data)?
+    let Raster { w, h, layout, data: samples, first, stride } = raster
+    let .Some(profile) = profile_of(tags, layout is .Gray8 | .Gray16 | .GrayAlpha8 | .GrayAlpha16) else { fail .Unsupported }
+    if Profile.is_hdr(profile) { fail .Unsupported }
+    let picture = Picture { w, h, layout, data: samples, first, stride, profile }
+    // Browsers ignore a WebP's orientation.
+    if tags.turn is .Some(turn) && !is_webp { picture = turn_picture(picture, turn) }
+    srgb_rgba8(picture)
+}
+
+/// The body of a JPEG's first `marker` segment starting with `name`, after the name.
+priv fn jpeg_segment(data: [u8], marker: u8, name: [u8]) -> Option<[u8]> from { data } {
+    if !data.starts_with(b"\xff\xd8") { return .None }
+    let at: u64 = 2
+    while next_segment(data, mut at) is .Some((code, body)) {
+        if code == marker && body.starts_with(name) { return .Some(body[name.len()..]) }
+    }
+    .None
+}
+
+priv fn jpeg_orientation(data: [u8]) -> Option<u8> { exif_turn(jpeg_segment(data, 0xe1, b"Exif\x00\x00")?) }
+
+/// The orientation in EXIF data, when it turns or mirrors the picture.
+priv fn exif_turn(tiff: [u8]) -> Option<u8> {
+    if tiff.len() < 8 { return .None }
+    let little = if tiff[0..4].eq(b"II\x2a\x00") { true } else if tiff[0..4].eq(b"MM\x00\x2a") { false } else { return .None }
+    let table = tiff_u32(tiff, 4, little).to_u64()
+    if table + 2 > tiff.len() { return .None }
+    for i in 0..tiff_u16(tiff, table, little).to_u64() {
+        let entry = table + 2 + i * 12
+        if entry + 12 > tiff.len() { return .None }
+        if tiff_u16(tiff, entry, little) == 0x0112 {
+            let turn = tiff_u16(tiff, entry + 8, little)
+            return if turn >= 2 && turn <= 8 { .Some(turn.to_u8()) } else { .None }
+        }
+    }
+    .None
+}
+
+priv fn tiff_u16(data: [u8], at: u64, little: bool) -> u32 {
+    (if little { std.bytes.load_u16_le(data, at) } else { std.bytes.load_u16_be(data, at) }).to_u32()
+}
+
+priv fn tiff_u32(data: [u8], at: u64, little: bool) -> u32 {
+    if little { std.bytes.load_u32_le(data, at) } else { std.bytes.load_u32_be(data, at) }
+}
+
+/// `jpeg` with an EXIF segment that says only how to turn it.
+priv fn oriented(jpeg: [u8], turn: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(jpeg.len() + 36)
+    out.push_bytes(jpeg[0..2])
+    out.push_bytes(b"\xff\xe1\x00\x22Exif\x00\x00MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00")
+    out.push(turn)
+    out.push_bytes(b"\x00\x00\x00\x00\x00\x00")
+    out.push_bytes(jpeg[2..])
+    out
+}
+
+/// The picture's colours as 8-bit sRGB, keeping its alpha. Colours outside sRGB are clipped.
+priv fn srgb_rgba8(p: Picture) -> image.Image needs { std.tasks.Tasks } {
+    let w = p.w
+    let pixels = Vec.filled(w * p.h * 4, 255u8)
+    let step = p.layout.pixel_bytes()
+    // Already 8-bit sRGB: where a pixel's green and blue are, to copy its bytes as they are.
+    let bytes: Option<(u64, u64)> = match p.layout {
+        _ if p.profile.mix is .Some(_) || p.profile.tones.len() != 1 || !(p.profile.tones[0] is .Srgb) => .None
+        .Gray8 | .GrayAlpha8 => .Some((0, 0))
+        .Rgb8 | .Rgba8 => .Some((1, 2))
+        _ => .None
+    }
+    // Where a pixel's alpha is, and how many bytes; none for the opaque layouts.
+    let (at, wide): (u64, u64) = match p.layout {
+        .GrayAlpha8 => (1, 1)
+        .Rgba8 => (3, 1)
+        .GrayAlpha16 => (2, 2)
+        .Rgba16 => (6, 2)
+        _ => (0, 0)
+    }
+    std.tasks.par_for_chunks_mut<u8>(mut pixels.view_of_mut(), w * 4 * 16, { band, mut chunk =>
+        let n = whole(w)
+        let line = Planes.new(n)
+        for row in 0..chunk.len() / (w * 4) {
+            let y = band * 16 + row
+            if bytes is .None { p.linear(y, 0, .None, mut line.r[0..n], mut line.g[0..n], mut line.b[0..n]) }
+            for x in 0..w {
+                let out = (row * w + x) * 4
+                let from = p.first + y * p.stride + x * step
+                if bytes is .Some((green, blue)) {
+                    chunk[out] = p.data[from]
+                    chunk[out + 1] = p.data[from + green]
+                    chunk[out + 2] = p.data[from + blue]
+                } else {
+                    chunk[out] = srgb_byte(line.r[x])
+                    chunk[out + 1] = srgb_byte(line.g[x])
+                    chunk[out + 2] = srgb_byte(line.b[x])
+                }
+                if wide == 1 {
+                    chunk[out + 3] = p.data[from + at]
+                } else if wide == 2 {
+                    chunk[out + 3] = ((be16(p.data.view_of(), from + at) * 255 + 32767) / 65535).to_u8()
+                }
+            }
+        }
+    })
+    image.Image { w: w.to_u32(), h: p.h.to_u32(), pixels }
+}
+
+priv fn srgb_byte(linear: f32) -> u8 {
+    let v = std.f32.clamp(linear, 0.0, 1.0).to_f64()
+    let encoded = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * std.f64.pow(v, 1.0 / 2.4) - 0.055 }
+    (encoded * 255.0 + 0.5).to_u8()
+}
+
+priv fn rgba_picture(img: image.Image) -> Picture {
+    let data: Vec<u8> = Vec.with_capacity(img.pixels.len() + SLACK)
+    data.push_bytes(img.pixels)
+    data.push_bytes(TAIL)
+    let w = img.w.to_u64()
+    Picture { w, h: img.h.to_u64(), layout: .Rgba8, data, first: 0, stride: w * 4, profile: Profile.uniform(.Srgb) }
+}
+
+/// What is known about one quality in one layout.
+@derive(Copy)
+priv enum Mark {
+    Fail { score: f64 }
+    Pass { score: f64 }
+    /// No smaller than the best so far; any computed score is discarded.
+    Big
+}
+
+priv struct Search {
+    original: view Original,
+    at_least: f64,
+    best: Option<Fit>,
+    /// The highest score of any try.
+    highest: f64,
+    tries: u64,
+}
+
+/// What encoding has told about each quality of one layout, for guessing at the ones not encoded.
+/// Unlike the marks, it includes qualities scored ahead that the search hasn't asked for.
+priv struct Known {
+    sizes: Vec<Option<f64>>,
+    scores: Vec<Option<f64>>,
+}
+
+priv fn Known.new() -> Known { Known { sizes: Vec.filled(101, .None), scores: Vec.filled(101, .None) } }
+
+/// The quality a one-threaded search asks for next, going by the marks so far, or `.None` when it is
+/// over. `first` is tried before anything else, and `found` says the other layout has a passing JPEG.
+priv fn next_quality(marks: [Option<Mark>], at_least: f64, first: u32, found: bool) -> Option<u32> {
+    // Everything from `high` up passes or is too big, and `low` fails.
+    let low: u32 = 0
+    let high: u32 = 101
+    let same_side: u64 = 0
+    let went_up = false
+    while high - low > 1 {
+        let q = if first > low && first < high {
+            first
+        } else if same_side < 2 {
+            // Interpolation can creep from one side, so after two steps that way it halves.
+            guess(low, high, marks, at_least)
+        } else {
+            (low + high) / 2
+        }
+        let .Some(mark) = marks[q.to_u64()] else { return .Some(q) }
+        let up = mark is .Fail { .. }
+        if up { low = q } else { high = q }
+        same_side = if up == went_up { same_side + 1 } else { 0 }
+        went_up = up
+    }
+    // A layout with nothing passing is only looked at further when the other found nothing either.
+    let passed = high <= 100 && marks[high.to_u64()] is .Some(.Pass { .. })
+    if !passed && found { return .None }
+    window_below(marks, if passed { high } else { 101 })
+}
+
+/// The first unmarked quality within [[WINDOW]] below `edge`, sliding `edge` down past any pass.
+priv fn window_below(marks: [Option<Mark>], start: u32) -> Option<u32> {
+    let edge = start
+    loop {
+        let floor: u32 = if edge > WINDOW { edge - WINDOW } else { 1 }
+        let lower = edge
+        let untried: Option<u32> = .None
+        for back in 1..=edge - floor {
+            let q = edge - back
+            match marks[q.to_u64()] {
+                .Some(.Pass { .. }) => lower = q
+                .None => if untried is .None { untried = .Some(q) }
+                _ => {}
+            }
+        }
+        if lower == edge { return untried }
+        edge = lower
+    }
+}
+
+/// The value at quality `q`, on the line by coarseness through the closest known qualities on both
+/// sides of it, or the closest two on one side. `.None` when nothing is known.
+priv fn estimate(known: [Option<f64>], q: u32) -> Option<f64> {
+    if known[q.to_u64()] is .Some(value) { return .Some(value) }
+    let under: Vec<u32> = []
+    let over: Vec<u32> = []
+    for back in 1..q {
+        let p = q - back
+        if under.len() < 2 && known[p.to_u64()] is .Some(_) { under.push(p) }
+    }
+    for p in q + 1..101 { if over.len() < 2 && known[p.to_u64()] is .Some(_) { over.push(p) } }
+    let (a, b) = if !under.is_empty() && !over.is_empty() {
+        (under[0], over[0])
+    } else if under.len() == 2 {
+        (under[0], under[1])
+    } else if over.len() == 2 {
+        (over[0], over[1])
+    } else if !under.is_empty() {
+        (under[0], under[0])
+    } else if !over.is_empty() {
+        (over[0], over[0])
+    } else {
+        return .None
+    }
+    let (from, to) = (known[a.to_u64()]?, known[b.to_u64()]?)
+    if a == b { return .Some(from) }
+    .Some(from + (coarseness(q) - coarseness(a)) / (coarseness(b) - coarseness(a)) * (to - from))
+}
+
+/// The qualities to encode at once, `quality` and up to one more for each further thread: those the
+/// search would ask for next if sizes and scores went as `known` suggests.
+priv fn Search.plan(s: Search, quality: u32, marks: [Option<Mark>], known: Known, earlier: Known, first: u32, found: bool, threads: u64) -> Vec<u32> {
+    let batch: Vec<u32> = [quality]
+    if threads == 1 { return batch }
+    // A layout not tried yet is taken to behave like the other one.
+    let (guide, scores) = if estimate(known.sizes, quality) is .None {
+        (earlier.sizes.view_of(), earlier.scores.view_of())
+    } else {
+        (known.sizes.view_of(), known.scores.view_of())
+    }
+    if estimate(guide, quality) is .None {
+        for q in spread(0, 101, threads - 1) { if q != quality { batch.push(q) } }
+        return batch
+    }
+    let imagined = marks.to_vec()
+    let limit = if s.best is .Some(fit) { fit.jpeg.len().to_f64() } else { std.f64.INFINITY }
+    let edge = quality
+    while batch.len() < threads && next_quality(imagined, s.at_least, first, found) is .Some(q) {
+        if known.sizes[q.to_u64()] is .None && !batch.contains(q) { batch.push(q) }
+        let size = estimate(guide, q) ?? 0.0
+        let score = estimate(scores, q) ?? 0.0
+        imagined[q.to_u64()] = .Some(if size >= limit {
+            .Big
+        } else if score < s.at_least {
+            .Fail { score }
+        } else {
+            limit = size
+            edge = q
+            .Pass { score }
+        })
+    }
+    fill_around(edge, known, threads, mut batch)
+    batch
+}
+
+/// Fills any remaining thread slots with untried neighbours of `edge`.
+priv fn fill_around(edge: u32, known: Known, threads: u64, mut batch: Vec<u32>) {
+    for away in 1..101u32 {
+        for q in [edge - std.num.min(away, edge), edge + away] {
+            if batch.len() == threads { return }
+            if q >= 1 && q <= 100 && known.sizes[q.to_u64()] is .None && !batch.contains(q) { batch.push(q) }
+        }
+    }
+}
+
+/// Encodes and scores `batch` at once, one thread and workspace each.
+priv fn Search.encode(s: Search, subsampled: bool, batch: [u32], mut ahead: Vec<Option<Attempt>>, mut known: Known)
+    needs { std.tasks.Tasks }
+    fails { image.Error }
+{
+    let limit = if s.best is .Some(fit) { fit.jpeg.len() } else { std.u64.MAX }
+    let original = s.original
+    let attempts = std.tasks.for_n_bounded(batch.len(), batch.len()) { i =>
+        let ws = MetricWorkspace.new()
+        try original.attempt(batch[i], subsampled, mut ws, limit)
+    }
+    while !attempts.is_empty() {
+        let next = attempts.pop() ?? break
+        let attempt = next?
+        // Popping runs through the results backwards.
+        let at = batch[attempts.len()].to_u64()
+        known.sizes[at] = .Some(attempt.jpeg.len().to_f64())
+        known.scores[at] = attempt.score
+        ahead[at] = .Some(attempt)
+    }
+}
+
+/// What the search makes of one encoded quality, keeping it when it is the best so far.
+priv fn Search.judge(mut s: Search, subsampled: bool, quality: u32, move attempt: Attempt) -> Mark {
+    s.tries += 1
+    // The best may have shrunk since this was encoded.
+    if s.best is .Some(fit) && attempt.jpeg.len() >= fit.jpeg.len() { return .Big }
+    let .Some(score) = attempt.score else { return .Big }
+    s.highest = std.f64.max(s.highest, score)
+    if !(score >= s.at_least) { return .Fail { score } }
+    let Attempt { jpeg, score: _ } = attempt
+    s.best = .Some(Fit { jpeg, quality, subsampled, score, tries: 0 })
+    .Pass { score }
+}
+
+/// Searches one chroma layout, scoring up to `threads` qualities at a time, and gives what it learnt.
+/// `earlier` is what the other layout did, to plan the first batch by.
+priv fn Search.layout(mut s: Search, subsampled: bool, threads: u64, earlier: Known) -> Known
+    needs { std.tasks.Tasks }
+    fails { image.Error }
+{
+    let marks: Vec<Option<Mark>> = Vec.filled(101, .None)
+    let ahead: Vec<Option<Attempt>> = [.None for _ in 0..101u64]
+    let known = Known.new()
+    // It starts where the other layout ended, then steers by the scores on both sides.
+    let found = s.best is .Some(_)
+    let first: u32 = if s.best is .Some(fit) { fit.quality } else { 75 }
+    while next_quality(marks, s.at_least, first, found) is .Some(q) {
+        let at = q.to_u64()
+        if ahead[at] is .None {
+            let batch = s.plan(q, marks, known, earlier, first, found, threads)
+            s.encode(subsampled, batch, mut ahead, mut known)?
+        }
+        let .Some(attempt) = ahead[at].take() else { break }
+        marks[at] = .Some(s.judge(subsampled, q, move attempt))
+    }
+    known
+}
+
+/// Up to `n` qualities evenly spaced between `low` and `high`, both left out.
+priv fn spread(low: u32, high: u32, n: u64) -> Vec<u32> {
+    let gap = (high - low).to_u64()
+    if gap - 1 <= n { return [low + i.to_u32() for i in 1..gap] }
+    [low + (i * gap / (n + 1)).to_u32() for i in 1..=n]
+}
+
+/// Where the score should cross the target, taking it as linear in the log of the quantiser scale,
+/// which it nearly is. Halves until both ends have a score.
+priv fn guess(low: u32, high: u32, marks: [Option<Mark>], at_least: f64) -> u32 {
+    let middle = (low + high) / 2
+    if low == 0 || high > 100 { return middle }
+    let .Some(.Fail { score: under }) = marks[low.to_u64()] else { return middle }
+    let .Some(.Pass { score: over }) = marks[high.to_u64()] else { return middle }
+    let from = coarseness(low)
+    let want = from + (at_least - under) / (over - under) * (coarseness(high) - from)
+    for q in low + 1..high { if coarseness(q) <= want { return q } }
+    high - 1
+}
+
+/// The log of how much JPEG multiplies its quantisation tables by at quality `q`, offset so that
+/// quality 100 stays finite.
+priv fn coarseness(q: u32) -> f64 {
+    let scale = if q < 50 { 5000 / q } else { 200 - q * 2 }
+    std.f64.ln(scale.to_f64() + 8.0)
+}
+
+/// Both layouts, 4:4:4 first.
+priv fn search(original: Original, at_least: f64) -> Fit
+    needs { std.tasks.Tasks }
+    fails { Short, image.Error }
+{
+    search_on(original, at_least, std.num.min(std.tasks.Tasks.width(), AT_ONCE))?
+}
+
+/// [[search]], scoring up to `threads` qualities at a time.
+priv fn search_on(original: Original, at_least: f64, threads: u64) -> Fit
+    needs { std.tasks.Tasks }
+    fails { Short, image.Error }
+{
+    let s = Search { original, at_least, best: .None, highest: -std.f64.INFINITY, tries: 0 }
+    let first = s.layout(false, threads, Known.new())?
+    s.layout(true, threads, first)?
+    let Search { original: _, at_least: _, best, highest, tries } = move s
+    let .Some(fit) = move best else { fail Short { score: highest, tries } }
+    fit.tries = tries
+    fit
+}

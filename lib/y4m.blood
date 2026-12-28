@@ -1,0 +1,403 @@
+/// Reading video frames: YUV4MPEG2 from a file or standard input, and anything else through
+/// `ffmpeg` or, for scripts, `vspipe`.
+namespace lacra
+
+/// The shape of a video's frames.
+@derive(Copy)
+pub struct FrameShape {
+    priv w: u64,
+    priv h: u64,
+    priv depth: u64,
+    /// How many times narrower and shorter chroma is, as shifts.
+    priv sub_x: u64,
+    priv sub_y: u64,
+    priv gray: bool,
+}
+
+pub fn FrameShape.sample_bytes(s: FrameShape) -> u64 { if s.depth > 8 { 2 } else { 1 } }
+pub fn FrameShape.chroma_width(s: FrameShape) -> u64 { (s.w + (1 << s.sub_x) - 1) >> s.sub_x }
+pub fn FrameShape.luma_bytes(s: FrameShape) -> u64 { s.w * s.h * s.sample_bytes() }
+
+pub fn FrameShape.chroma_bytes(s: FrameShape) -> u64 {
+    if s.gray { 0 } else { s.chroma_width() * ((s.h + (1 << s.sub_y) - 1) >> s.sub_y) * s.sample_bytes() }
+}
+
+priv fn FrameShape.bytes(s: FrameShape) -> u64 { s.luma_bytes() + 2 * s.chroma_bytes() }
+
+/// One frame as read: its header line, then the planes.
+pub struct Frame { priv data: std.bytes.Bytes, priv first: u64 }
+
+pub fn Frame.new() -> Frame { Frame { data: std.bytes.Bytes.new(), first: 0 } }
+
+/// Where a video's bytes come from.
+priv linear enum Source {
+    Stdin
+    File { fd: std.os.Fd }
+    Child { child: std.sys.ReadPipeChild }
+}
+
+/// A byte stream. Pipes from children hand out whatever they hold, so bytes past a request wait in
+/// `spare` from `at` on. `over` is set once a child has nothing more to say.
+priv linear struct Feed { source: Source, path: str, spare: std.bytes.Bytes, at: u64, over: bool }
+
+priv fn Feed.new(move source: Source, path: str) -> Feed {
+    Feed { source: move source, path: path.clone(), spare: std.bytes.Bytes.new(), at: 0, over: false }
+}
+
+priv fn with_path(e: std.sys.IoError, path: str) -> std.sys.IoError {
+    if e.path.is_empty() { std.sys.IoError { path: path.clone(), kind: e.kind } } else { e }
+}
+
+/// An open video.
+pub linear struct Video {
+    priv feed: Feed,
+    priv shape: FrameShape,
+    /// What the file says about its colours. Y4M itself can only say it uses the full range.
+    priv tags: ColourNames,
+    /// How many frames a regular file holds, from its size.
+    priv frames: Option<u64>,
+    /// It stopped partway through a frame, or where a frame should have started.
+    priv cut: bool,
+}
+
+priv const MAGIC: str = "YUV4MPEG2 "
+/// Longest header line accepted.
+priv const MAX_LINE: u64 = 4096
+/// Most memory taken on a header's word alone; anything bigger grows as its bytes arrive.
+priv const TRUST: u64 = 1 << 28
+/// Formats `yuv4mpegpipe` accepts with `-strict -1`, so rotated 4:2:2 converts cleanly instead of failing as 4:4:0.
+priv const Y4M_FORMATS: str = "format=yuv420p|yuv422p|yuv444p|yuv411p|gray|yuv420p9le|yuv422p9le|yuv444p9le|yuv420p10le|yuv422p10le|yuv444p10le|yuv420p12le|yuv422p12le|yuv444p12le|yuv420p14le|yuv422p14le|yuv444p14le|yuv420p16le|yuv422p16le|yuv444p16le|gray9le|gray10le|gray12le|gray16le|yuvj420p|yuvj422p|yuvj444p"
+
+/// Appends up to `max` bytes and returns how many; 0 is the end.
+priv fn Feed.read(mut f: Feed, mut into: std.bytes.Bytes, max: u64) -> u64
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    match f.source {
+        .Stdin => std.sys.Stdio.read_in_max(mut into, max)?
+        .File { fd } => std.sys.Fs.read_some_max(fd, mut into, max) catch { e => fail with_path(e, f.path) }
+        .Child { .. } => {
+            if f.at == f.spare.len() && f.refill()? == 0 { return 0 }
+            let n = std.num.min(max, f.spare.len() - f.at)
+            into.push_bytes(f.spare.view_of()[f.at..f.at + n])
+            f.at += n
+            n
+        }
+    }
+}
+
+/// Replaces `spare` with the child's next output. A linear value in an enum can't be changed in
+/// place, so the child comes out for the call and goes back after it.
+priv fn Feed.refill(mut f: Feed) -> u64 needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    f.spare.clear()
+    f.spare.reserve(1 << 20)
+    f.at = 0
+    match move std.mem.replace(mut f.source, .Stdin) {
+        .Child { child } => {
+            let child = move child
+            let got = try child.read_some(mut f.spare)
+            Source.close(std.mem.replace(mut f.source, .Child { child: move child }))
+            match got {
+                .Ok(n) => {
+                    f.over = n == 0
+                    n
+                }
+                .Err(e) => fail e
+            }
+        }
+        other => {
+            Source.close(move other)
+            0
+        }
+    }
+}
+
+/// Appends bytes until `into` is `len` long, or the video ends.
+priv fn Feed.fill(mut f: Feed, mut into: std.bytes.Bytes, len: u64) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    while into.len() < len {
+        if f.read(mut into, len - into.len())? == 0 { return false }
+    }
+    true
+}
+
+/// Appends the rest of a line, newline included, and returns where the next one starts.
+priv fn Feed.finish_line(mut f: Feed, mut into: std.bytes.Bytes) -> Option<u64>
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let at: u64 = 0
+    while at < MAX_LINE {
+        if at == into.len() && f.read(mut into, 1)? == 0 { return .None }
+        if into.view_of()[at] == '\n' { return .Some(at + 1) }
+        at += 1
+    }
+    .None
+}
+
+priv fn Source.close(move s: Source) needs { std.sys.Fs, std.sys.Process } {
+    match move s {
+        .Stdin => {}
+        .File { fd } => std.sys.Fs.close_quiet(move fd)
+        .Child { child } => {
+            // Dead before its pipe closes, or ffmpeg may complain that nobody is reading. The pipe
+            // runs dry once it is.
+            if (try std.sys.Process.kill(child.pid().to_u64(), std.sys.SIGKILL)) is .Ok(_) {
+                let left = std.bytes.Bytes.new()
+                while (child.read_some(mut left) catch { std.sys.IoError { .. } => 0 }) > 0 { left.clear() }
+            }
+            std.sys.ReadPipeChild.abort(move child)
+        }
+    }
+}
+
+priv fn Feed.close(move f: Feed) needs { std.sys.Fs, std.sys.Process } {
+    let Feed { source, .. } = move f
+    Source.close(move source)
+}
+
+/// Whether `path` is a video, going by its first bytes or `.vpy`. `.None` when there is no telling
+/// without using it up, as with a pipe, or when it won't open.
+pub fn is_video(path: str) -> Option<bool> needs { std.sys.Fs } {
+    if path.ends_with(".vpy") { return .Some(true) }
+    if !is_regular_file(path) { return .None }
+    let head = std.bytes.Bytes.new()
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        let _ = std.sys.Fs.read_some_max(fd, mut head, 512)?
+    } catch { std.sys.IoError { .. } => return .None }
+    .Some(starts_video(head))
+}
+
+priv fn starts_video(head: [u8]) -> bool {
+    if head.len() < 12 { return false }
+    for magic in [MAGIC, "DKIF", "FLV\x01", "OggS"] { if head.starts_with(magic) { return true } }
+    // Matroska, ASF, MXF, two kinds of MPEG and bare H.264 or H.265.
+    if be32(head, 0) is 0x1a45dfa3 | 0x3026b275 | 0x060e2b34 | 0x000001ba | 0x000001b3 | 0x00000001 { return true }
+    if head.starts_with(b"RIFF") { return head[8..12].eq(b"AVI ") }
+    // HEIC, AVIF and Canon's raw pictures are MP4 files too.
+    if head[4..8].eq(b"ftyp") { return !has_brand(head, ["mif1", "msf1", "heic", "heix", "hevc", "hevx", "avif", "avis", "crx "]) }
+    for atom in ["moov", "mdat", "wide", "free", "skip"] { if head[4..8].eq(atom) { return true } }
+    // MPEG-TS packets are 188 bytes, or 192 with a timestamp in front.
+    for (first, step) in [(0u64, 188u64), (4, 192)] {
+        if head.len() > first + 2 * step && head[first] == 0x47 && head[first + step] == 0x47 && head[first + 2 * step] == 0x47 { return true }
+    }
+    false
+}
+
+/// Whether a video's path stands for standard input.
+pub fn is_stdin(path: str) -> bool { path == "-" || path == "/dev/stdin" }
+
+/// Opens `path`; `-` is standard input.
+pub fn Video.open(path: str) -> Video
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, Unreadable }
+{
+    if path.ends_with(".vpy") {
+        let script = if path.starts_with("-") { "./$path" } else { path.clone() }
+        return Video.start(spawn(["vspipe", "-c", "y4m", script, "-"], path)?, path)?
+    }
+    let regular = false
+    let source: Source = if is_stdin(path) { .Stdin } else {
+        let fd = std.sys.Fs.open(path, .Read)?
+        errdefer std.sys.Fs.close_quiet(move fd)
+        regular = (std.sys.Fs.stat_fd(fd) catch { e => fail with_path(e, path) }).kind is .File
+        .File { fd: move fd }
+    }
+    let feed = Feed.new(move source, path)
+    let start = std.bytes.Bytes.new()
+    let native = {
+        errdefer Feed.close(move feed)
+        feed.fill(mut start, MAGIC.len())? && start.view_of().eq(MAGIC)
+    }
+    if native { return Video.start_after(move feed, move start, path)? }
+    Feed.close(move feed)
+    if !regular || start.is_empty() { fail Unreadable { path: path.clone(), why: if start.len() < MAGIC.len() { .Damaged } else { .Piped } } }
+    let (tags, rgb) = probe(path)?
+    // Y4M has no RGB, so its planes go through as they are, named as the identity matrix orders them.
+    let filter = if rgb is .Some((depth, alpha)) {
+        let deep = if depth == 8 { "" } else { "${depth}le" }
+        let planar = if alpha { "gbrap" } else { "gbrp" }
+        "format=$planar$deep,mergeplanes=0x000102:yuv444p$deep"
+    } else { Y4M_FORMATS.clone() }
+    let child = spawn(["ffmpeg", "-v", "error", "-nostdin", "-i", "file:$path", "-map", "0:v:0",
+        "-vf", filter, "-fps_mode", "passthrough", "-strict", "-1", "-f", "yuv4mpegpipe", "-"], path)?
+    let video = Video.start(move child, path)?
+    video.tags = if rgb.is_some() { ColourNames { matrix: "gbr", ..tags } } else { ColourNames { full_range: video.tags.full_range, ..tags } }
+    video
+}
+
+/// Asks `ffprobe` for the colour tags that Y4M would lose on the way here, and whether the video is
+/// stored as RGB (the Y4M depth to ask FFmpeg for, and whether it is planar with alpha so
+/// `mergeplanes` can drop alpha without swscale).
+priv fn probe(path: str) -> (ColourNames, Option<(u64, bool)>) needs { std.sys.Process } fails { std.sys.IoError, Unreadable } {
+    let ask = std.sys.command("ffprobe")
+    ask.args = ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=pix_fmt,color_range,color_space,color_transfer,color_primaries",
+        "-of", "default=noprint_wrappers=1", "file:$path"]
+    ask.stderr = .Inherit
+    let said = std.sys.Process.run(ask) catch { std.sys.Nonzero { .. } => fail Unreadable { path: path.clone(), why: .Damaged }, _ => ? }
+    let tags = ColourNames { matrix: "", transfer: "", primaries: "", full_range: true }
+    let rgb: Option<(u64, bool)> = .None
+    for line in said.stdout.lines() {
+        if (try line.strip_prefix("pix_fmt=")) is .Ok(v) {
+            rgb = if y4m_depth(v) is .Some(depth) { .Some((depth, v.starts_with("gbrap"))) } else { .None }
+        }
+        if (try line.strip_prefix("color_range=")) is .Ok(v) { tags.full_range = v != "tv" }
+        if (try line.strip_prefix("color_space=")) is .Ok(v) { tags.matrix = v }
+        if (try line.strip_prefix("color_transfer=")) is .Ok(v) { tags.transfer = v }
+        if (try line.strip_prefix("color_primaries=")) is .Ok(v) { tags.primaries = v }
+    }
+    (tags, rgb)
+}
+
+/// The Y4M depth to ask FFmpeg for when it converts one of its RGB pixel formats, or `.None` for any other format.
+priv fn y4m_depth(format: str) -> Option<u64> {
+    let rgb = format.contains("rgb") || format.contains("bgr") || format.starts_with("gbr") || format == "pal8"
+    if !rgb || format.starts_with("bayer") { return .None }
+    for wide in ["16", "32", "48", "64", "96", "128"] { if format.contains(wide) { return .Some(16) } }
+    for depth in [9u64, 10, 12, 14] { if format.contains("$depth") { return .Some(depth) } }
+    .Some(8)
+}
+
+priv fn spawn(argv: Vec<str>, path: str) -> Feed needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.RawCommand.new([std.bytes.Bytes.from_vec(std.bytes.of_str(a)) for a in argv])
+    let child = std.sys.spawn_stdout_raw(cmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true,
+    })?
+    Feed.new(.Child { child: move child }, path)
+}
+
+priv fn Video.start(move feed: Feed, path: str) -> Video
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, Unreadable }
+{
+    Video.start_after(move feed, std.bytes.Bytes.new(), path)?
+}
+
+/// Reads the rest of the stream header after the bytes already in `line`.
+priv fn Video.start_after(move feed: Feed, move line: std.bytes.Bytes, path: str) -> Video
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError, Unreadable }
+{
+    errdefer Feed.close(move feed)
+    if feed.finish_line(mut line)? is .None { fail Unreadable { path: path.clone(), why: .Damaged } }
+    let (shape, full_range) = read_header(line) catch { why => fail Unreadable { path: path.clone(), why } }
+    let size = if feed.source is .File { fd } { std.sys.Fs.size(fd) catch { e => fail with_path(e, path) } } else { 0 }
+    let frames: Option<u64> = if size > line.len() { .Some((size - line.len()) / (FRAME.len() + shape.bytes())) } else { .None }
+    let tags = ColourNames { matrix: "", transfer: "", primaries: "", full_range }
+    Video { feed: move feed, shape, tags, frames, cut: false }
+}
+
+/// Parses `YUV4MPEG2 W640 H360 F25:1 C420p10 ...`.
+priv fn read_header(line: [u8]) -> (FrameShape, bool) fails { BadPicture } {
+    let text = std.text.from_utf8_slice(line) ?? fail .Damaged
+    if !text.starts_with(MAGIC) { fail .Damaged }
+    let shape = FrameShape { w: 0, h: 0, depth: 8, sub_x: 1, sub_y: 1, gray: false }
+    let full_range = false
+    for field in std.text.split_whitespace(text) {
+        if !field.is_char_boundary(1) { continue }
+        let value = field[1..]
+        match field.byte(0) {
+            'W' => shape.w = std.num.parse_u64(value) ?? 0
+            'H' => shape.h = std.num.parse_u64(value) ?? 0
+            'C' => shape.set_sampling(value)?
+            'X' => if value == "COLORRANGE=FULL" { full_range = true }
+            _ => {}
+        }
+    }
+    if shape.w == 0 || shape.h == 0 || shape.w > MAX_SIDE || shape.h > MAX_SIDE { fail .Damaged }
+    (shape, full_range)
+}
+
+/// Reads a `C` field such as `420jpeg`, `422p10` or `mono12`.
+priv fn FrameShape.set_sampling(mut s: FrameShape, name: str) fails { BadPicture } {
+    let cut = name.floor_char_boundary(if name.starts_with("mono") { 4 } else { 3 })
+    let rest = name[cut..]
+    let (sub_x, sub_y, gray): (u64, u64, bool) = match name[0..cut] {
+        "420" => (1, 1, false)
+        "422" => (1, 0, false)
+        "444" => (0, 0, false)
+        "411" => (2, 0, false)
+        "mono" => (0, 0, true)
+        _ => fail .Unsupported
+    }
+    let digits = if rest.starts_with("p") { rest[1..] } else { rest }
+    let depth = if rest == "" || rest == "jpeg" || rest == "paldv" || rest == "mpeg2" { 8 } else { std.num.parse_u64(digits) ?? 0 }
+    if depth < 8 || depth > 16 { fail .Unsupported }
+    s.depth = depth
+    s.sub_x = sub_x
+    s.sub_y = sub_y
+    s.gray = gray
+}
+
+/// Reads the next frame into `frame`, reusing its memory. False once the video is over.
+pub fn Video.next(mut v: Video, mut frame: Frame) -> bool
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let size = v.shape.bytes()
+    frame.data.clear()
+    frame.data.reserve(std.num.min(FRAME.len() + size + SLACK, TRUST))
+    // Nearly every frame header is this short, so one read gets the whole frame.
+    let full = v.feed.fill(mut frame.data, FRAME.len() + size)?
+    if frame.data.is_empty() { return false }
+    let head = frame.data.view_of()
+    let marked = head.starts_with(b"FRAME\n") || head.starts_with(b"FRAME ")
+    if full && marked && v.feed.finish_line(mut frame.data)? is .Some(at) && v.feed.fill(mut frame.data, at + size)? {
+        frame.first = at
+        frame.data.push_bytes(TAIL)
+        true
+    } else {
+        v.cut = true
+        false
+    }
+}
+
+priv const FRAME: str = "FRAME\n"
+
+/// Closes a video. False if a child that was read to its end then reported failure; one still
+/// going is stopped, which is no fault of its own.
+pub fn Video.close(move v: Video) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let Video { feed, .. } = move v
+    let Feed { source, over, .. } = move feed
+    match move source {
+        .Child { child } => {
+            if over { return try { std.sys.ReadPipeChild.close(move child)? is .Code { code: 0 } } catch { std.sys.IoError { .. } => false } }
+            Source.close(.Child { child: move child })
+        }
+        other => Source.close(move other)
+    }
+    true
+}
+
+test "videos are told from pictures by their first bytes" {
+    for video in ["YUV4MPEG2 W8 H8\n", "\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom", "\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ", "RIFF\x00\x00\x00\x00AVI LIST"] {
+        assert starts_video(std.bytes.of_str(video))
+    }
+    for picture in ["\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic", "\x00\x00\x00\x1cftypisom\x00\x00\x00\x00isommif1avif", "RIFF\x00\x00\x00\x00WEBPVP8 ", "\x00\x00\x01\x00\x01\x00\x10\x10\x00\x00\x01\x00"] {
+        assert !starts_video(std.bytes.of_str(picture))
+    }
+    let ts = Vec.filled(400, 0u8)
+    for at in [0u64, 188, 376] { ts[at] = 0x47 }
+    assert starts_video(ts)
+    ts[188] = 0
+    assert !starts_video(ts)
+}
+
+test "RGB pixel formats and their depths" {
+    for name in ["rgb24", "bgr0", "gbrp", "gbrap", "argb", "pal8", "rgb565le"] { assert y4m_depth(name) == .Some(8) }
+    assert y4m_depth("gbrp10le") == .Some(10) && y4m_depth("x2rgb10le") == .Some(10) && y4m_depth("gbrap12be") == .Some(12)
+    for name in ["rgb48le", "rgba64be", "gbrpf32le", "gbrp16le", "rgba128le"] { assert y4m_depth(name) == .Some(16) }
+    for name in ["yuv420p", "yuv444p10le", "gray", "nv12", "bayer_gbrg8", "xyz12le", ""] { assert y4m_depth(name) is .None }
+}
+
+test "stream headers" {
+    let (s, full) = read_header(b"YUV4MPEG2 W1920 H1080 F24:1 Ip A1:1 C420p10 XYSCSS=420P10 XCOLORRANGE=FULL\n") catch { _ => return assert false }
+    assert s.w == 1920 && s.h == 1080 && s.depth == 10 && s.sub_x == 1 && s.sub_y == 1 && full
+    assert s.bytes() == 1920 * 1080 * 3
+    assert (try read_header(b"YUV4MPEG2 W8 H8 C444alpha\n")) is .Err(_)
+    assert (try read_header(b"YUV4MPEG2 W8 C420\n")) is .Err(_)
+}

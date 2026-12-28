@@ -1,0 +1,36 @@
+namespace lacra
+
+test "shares add up to the score, at odd sizes and on both backgrounds" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, layout) in [(701u64, 205u64, Layout.Rgb8), (64, 64, .Rgb8), (9, 23, .Rgb8), (333, 101, .Rgba8)] {
+            let step = layout.pixel_bytes()
+            let a: Vec<u8> = [((i * 31 + i / (w * step) * 17) & 255).to_u8() for i in 0..w * h * step]
+            let b: Vec<u8> = [((i * 31 + i / (w * step) * 17 + i % 7 * 3) & 255).to_u8() for i in 0..w * h * step]
+            let heat = heat_pixels(a, b, w, h, layout)?
+            assert heat.score == score_pixels(a, b, w, h, layout)?
+            assert heat.score < 95.0
+            let total: f64 = 0.0
+            for s in heat.share { total += s.to_f64() }
+            assert std.f64.abs(score_of(total) - heat.score) < 0.01
+            assert heat.paint().len() == w * h * 4
+        }
+    }
+}
+
+test "heat lands where the copy differs" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 256
+        let a = Vec.filled(w * w * 3, 120u8)
+        let b = a.clone()
+        for y in 192..224 { for x in 32..64 { b[(y * w + x) * 3] = if (x + y) % 2 == 0 { 200 } else { 60 } } }
+        let heat = heat_pixels(a, b, w, w, .Rgb8)?
+        let near: f64 = 0.0
+        let all: f64 = 0.0
+        for y in 0..w { for x in 0..w {
+            let s = heat.share[y * w + x].to_f64()
+            all += s
+            if y >= 160 && x < 96 { near += s }
+        } }
+        assert near > 0.95 * all
+    }
+}

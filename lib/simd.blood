@@ -1,0 +1,51 @@
+/// The few eight-lane helpers the kernels share. Everything else is `std.simd.f32x8` and the
+/// vector operators.
+namespace lacra
+
+priv const LANES: u64 = 8
+
+@inline(always)
+@overflow(wrap)
+priv fn load(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+
+@inline(always)
+@overflow(wrap)
+priv fn store(v: simd<f32, 8>, mut xs: [f32], at: u64) { std.simd.f32x8.store_slice(v, mut xs, at) }
+
+@inline(always)
+priv fn splat(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// `a * b + c` with one rounding. WebAssembly has no such instruction, and `std.simd` calls a
+/// function for every lane there, so it goes through `f64`: the product is exact, and rounding the
+/// sum twice almost never changes the result.
+///
+/// `web/build.sh` finds the line with `.Wasm` by its exact text. Change both together.
+@inline(always)
+priv fn fma(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    if !(std.os.target() is .Wasm) { return std.simd.f32x8.fma(a, b, c) }
+    let x = a.to_array()
+    let y = b.to_array()
+    let z = c.to_array()
+    let out = [0.0f32; 8]
+    for i in 0..4 {
+        let k = 2 * i
+        let r = (std.simd.f64x2.from_array([x[k].to_f64(), x[k + 1].to_f64()]) * std.simd.f64x2.from_array([y[k].to_f64(), y[k + 1].to_f64()])
+            + std.simd.f64x2.from_array([z[k].to_f64(), z[k + 1].to_f64()])).to_array()
+        out[k] = r[0].to_f32()
+        out[k + 1] = r[1].to_f32()
+    }
+    std.simd.f32x8.from_array(out)
+}
+
+@inline(always)
+priv fn at_least_zero(v: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.max(v, splat(0.0)) }
+
+/// Rounds a row length up to whole vectors.
+@inline(always)
+priv fn whole(n: u64) -> u64 { (n + LANES - 1) & ~(LANES - 1) }
+
+/// `true` in the first `n` lanes.
+priv fn first_lanes(n: u64) -> simd<bool, 8> {
+    let index: [f32; 8] = [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+    std.simd.f32x8.from_array(index) < splat(n.to_f32())
+}

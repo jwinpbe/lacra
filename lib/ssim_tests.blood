@@ -1,0 +1,32 @@
+namespace lacra
+
+// The numbers are the C++ `ssimulacra2` program's, for these pixels in 8-bit PNGs. Lacra is within
+// 1.9e-5 of them here. The pictures are small enough that one misplaced weight shows.
+test "scores match SSIMULACRA 2's reference on generated colour edges" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, split, blue, want) in [
+            (8u64, 8u64, 4u64, false, 77.55990592f64),
+            (8, 8, 8, false, 77.31524929),
+            (8, 16, 12, true, 86.73877542),
+        ] {
+            let a: Vec<u8> = []
+            for y in 0..h {
+                for x in 0..w {
+                    let red = x + y < split
+                    a.push(if red { 235u8 } else { 15u8 })
+                    a.push(if red { 15u8 } else if blue { 15u8 } else { 235u8 })
+                    a.push(if red { 15u8 } else if blue { 235u8 } else { 15u8 })
+                }
+            }
+            let b: Vec<u8> = []
+            for y in 0..h {
+                for x in 0..w {
+                    let at = (y * w + std.num.min(x + 1, w - 1)) * 3
+                    b.push_bytes(a.view_of()[at..at + 3])
+                }
+            }
+            let score = score_pixels(a, b, w, h, .Rgb8)?
+            assert std.f64.abs(score - want) < 1.0e-4
+        }
+    }
+}

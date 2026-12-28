@@ -1,0 +1,159 @@
+/// ICC profiles of the matrix/curve kind, which is nearly every RGB and gray profile in the wild.
+/// Profiles built on lookup tables, CMYK ones included, are not read.
+namespace lacra
+
+/// The white point profile colours are relative to.
+priv const D50: [f64; 3] = [0.9642, 1.0, 0.8249]
+
+/// Closer than this to sRGB, a profile is sRGB: files carry many roundings of the same curve.
+priv const SAME_COLOR: f64 = 1.0e-3
+
+/// How to linearize a picture with these tags. `.None` means it names a profile this can't read.
+priv fn profile_of(tags: Tags, gray: bool) -> Option<Profile> {
+    if tags.cicp is .Some(codes) { return cicp_profile(codes) }
+    if tags.icc is .Some(icc) { return icc_profile(icc, gray) }
+    if tags.gamma is .None && tags.chroma is .None { return .Some(Profile.uniform(.Srgb)) }
+    let tone = if tags.gamma is .Some(gamma) { Tone.sampled_or_srgb({ v => std.f64.pow(v, gamma) }, SAME_COLOR)? } else { Tone.Srgb }
+    let mix = if tags.chroma is .Some(c) && !gray {
+        let white = xyz_of(c[0], c[1])
+        let to_xyz = rgb_to_xyz([c[2], c[3], c[4], c[5], c[6], c[7]], white)
+        rgb_to_xyz(SRGB_XY, d65()).inverse().times(adapt(white, d65())).times(to_xyz)
+    } else {
+        IDENTITY
+    }
+    if !mix.is_finite() { return .None }
+    .Some(simplest([tone], mix))
+}
+
+/// Drops the parts of a conversion that do nothing, and reuses the fast sRGB curve where it fits.
+priv fn simplest(move tones: Vec<Tone>, mix: Matrix) -> Profile {
+    if tones.all({ t => t.near_srgb(SAME_COLOR) }) { tones = [.Srgb] }
+    Profile { tones, mix: if mix.near(IDENTITY, SAME_COLOR) { .None } else { .Some(mix) } }
+}
+
+priv fn icc_profile(icc: [u8], gray: bool) -> Option<Profile> {
+    if icc.len() < 132 { return .None }
+    let space = icc[16..20]
+    if space.eq(b"GRAY") {
+        if !gray || !icc[20..24].eq(b"XYZ ") { return .None }
+        let curve = icc_curve(icc_tag(icc, b"kTRC")?)?
+        return .Some(simplest([curve], IDENTITY))
+    }
+    if gray || !space.eq(b"RGB ") || !icc[20..24].eq(b"XYZ ") { return .None }
+    let r = icc_xyz(icc_tag(icc, b"rXYZ")?)?
+    let g = icc_xyz(icc_tag(icc, b"gXYZ")?)?
+    let b = icc_xyz(icc_tag(icc, b"bXYZ")?)?
+    let rt = icc_tag(icc, b"rTRC")?
+    let gt = icc_tag(icc, b"gTRC")?
+    let bt = icc_tag(icc, b"bTRC")?
+    let tones: Vec<Tone> = if gt.eq(rt) && bt.eq(rt) {
+        [icc_curve(rt)?]
+    } else {
+        let rc = icc_curve(rt)?
+        let gc = if gt.eq(rt) { rc.clone() } else { icc_curve(gt)? }
+        let bc = if bt.eq(rt) { rc.clone() } else if bt.eq(gt) { gc.clone() } else { icc_curve(bt)? }
+        [move rc, move gc, move bc]
+    }
+    let to_pcs = Matrix.of([r[0], g[0], b[0], r[1], g[1], b[1], r[2], g[2], b[2]])
+    let srgb_to_pcs = adapt(d65(), D50).times(rgb_to_xyz(SRGB_XY, d65()))
+    let mix = srgb_to_pcs.inverse().times(to_pcs)
+    if !mix.is_finite() { return .None }
+    .Some(simplest(move tones, mix))
+}
+
+/// The bytes of one tag.
+priv fn icc_tag(icc: [u8], name: [u8]) -> Option<[u8]> from { icc } {
+    let count = std.num.min(be32(icc, 128).to_u64(), (icc.len() - 132) / 12)
+    for i in 0..count {
+        let at = 132 + i * 12
+        if icc[at..at + 4].eq(name) {
+            let from = be32(icc, at + 4).to_u64()
+            let len = be32(icc, at + 8).to_u64()
+            if from > icc.len() || len > icc.len() - from { return .None }
+            return .Some(icc[from..from + len])
+        }
+    }
+    .None
+}
+
+/// A signed 16.16 number.
+priv fn fixed(data: [u8], at: u64) -> f64 { std.bytes.load_i32_be(data, at).to_f64() / 65536.0 }
+
+priv fn icc_xyz(tag: [u8]) -> Option<[f64; 3]> {
+    if tag.len() < 20 || !tag[0..4].eq(b"XYZ ") { return .None }
+    .Some([fixed(tag, 8), fixed(tag, 12), fixed(tag, 16)])
+}
+
+priv fn icc_curve(tag: [u8]) -> Option<Tone> {
+    if tag.len() < 12 { return .None }
+    if tag[0..4].eq(b"curv") {
+        let n = be32(tag, 8).to_u64()
+        if n > (tag.len() - 12) / 2 { return .None }
+        if n == 0 { return .Some(.Linear) }
+        let points = [be16(tag, 12 + i * 2).to_f64() for i in 0..n]
+        if n == 1 {
+            let gamma = points[0] / 256.0
+            return Tone.sampled_or_srgb({ v => std.f64.pow(v, gamma) }, SAME_COLOR)
+        }
+        return Tone.sampled_or_srgb({ v => between(points, v) / 65535.0 }, SAME_COLOR)
+    }
+    if !tag[0..4].eq(b"para") { return .None }
+    // Parameters g a b c d e f; each kind uses a prefix of them.
+    let kind = be16(tag, 8).to_u64()
+    if kind > 4 { return .None }
+    let used: u64 = [1u64, 3, 4, 5, 7][kind]
+    if tag.len() < 12 + used * 4 { return .None }
+    let p = [0.0f64; 7]
+    for i in 0..used { p[i] = fixed(tag, 12 + i * 4) }
+    if (kind == 1 || kind == 2) && p[1] == 0.0 { return .None }
+    Tone.sampled_or_srgb({ v => parametric(kind, p, v) }, SAME_COLOR)
+}
+
+priv fn be16(data: [u8], at: u64) -> u32 { std.bytes.load_u16_be(data, at).to_u32() }
+
+/// Reads evenly spaced `points` at `v` in `0..1`, clamped above it.
+priv fn between(points: [f64], v: f64) -> f64 {
+    let at = std.f64.min(v, 1.0) * (points.len() - 1).to_f64()
+    let i = std.num.min(at.to_u64(), points.len() - 2)
+    points[i] + (points[i + 1] - points[i]) * (at - i.to_f64())
+}
+
+/// The five `parametricCurveType` functions.
+priv fn parametric(kind: u64, p: [f64; 7], v: f64) -> f64 {
+    let (g, a, b, c, d) = (p[0], p[1], p[2], p[3], p[4])
+    let curve = std.f64.pow(std.f64.max(a * v + b, 0.0), g)
+    match kind {
+        0 => std.f64.pow(v, g)
+        1 => if v >= -b / a { curve } else { 0.0 }
+        2 => if v >= -b / a { curve + c } else { c }
+        3 => if v >= d { curve } else { c * v }
+        _ => if v >= d { curve + p[5] } else { c * v + p[6] }
+    }
+}
+
+test "non-finite cHRM, gAMA, and ICC curves are rejected" {
+    assert profile_of(Tags { chroma: .Some([0.3127, 0.0, 0.64, 0.33, 0.3, 0.6, 0.15, 0.06]) }, false) is .None
+    assert profile_of(Tags { chroma: .Some([0.3127, 0.329, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5]) }, false) is .None
+    assert profile_of(Tags { gamma: .Some(100000.0) }, false) is .None
+    let para_div0: [u8; 24] = [
+        'p', 'a', 'r', 'a', 0, 0, 0, 0, 0, 1, 0, 0,
+        0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]
+    assert icc_curve(para_div0) is .None
+    let para_neg: [u8; 16] = ['p', 'a', 'r', 'a', 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 0, 0]
+    assert icc_curve(para_neg) is .None
+}
+
+test "a GRAY ICC profile is rejected on RGB pictures and without an XYZ PCS" {
+    let icc = Vec.filled(156, 0u8)
+    icc[16] = 'G'; icc[17] = 'R'; icc[18] = 'A'; icc[19] = 'Y'
+    icc[20] = 'X'; icc[21] = 'Y'; icc[22] = 'Z'; icc[23] = ' '
+    icc[131] = 1
+    icc[132] = 'k'; icc[133] = 'T'; icc[134] = 'R'; icc[135] = 'C'
+    icc[139] = 144; icc[143] = 12
+    icc[144] = 'c'; icc[145] = 'u'; icc[146] = 'r'; icc[147] = 'v'
+    assert icc_profile(icc, true) is .Some(_)
+    assert icc_profile(icc, false) is .None
+    icc[20] = 'L'; icc[21] = 'a'; icc[22] = 'b'; icc[23] = ' '
+    assert icc_profile(icc, true) is .None
+}

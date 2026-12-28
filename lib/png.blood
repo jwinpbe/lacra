@@ -1,0 +1,349 @@
+/// PNG files, read at full depth.
+///
+/// `image.decode` hands back 8-bit RGBA. The metric wants 16-bit samples as they are, and it can
+/// read the unfiltered scanlines where they lie, so the common layouts are decoded here on the
+/// `image` package's inflater and wavefront filters. Interlaced, indexed, keyed and
+/// 1/2/4-bit files go through `image.decode`.
+namespace lacra
+
+/// Why a file could not be used.
+@derive(Eq, Show)
+pub enum BadPicture {
+    /// The bytes don't follow the format.
+    Damaged
+    /// A format or layout this program doesn't read.
+    Unsupported
+    /// A video other than Y4M, which has to be in a file.
+    Piped
+    /// A video where a picture belongs.
+    Video
+}
+
+/// What a file says about its pixels.
+priv struct Tags {
+    /// `cICP`: primaries, transfer and matrix codes, then 1 for the full range. Overrides the rest.
+    cicp: Option<[u8; 4]> = .None,
+    icc: Option<Vec<u8>> = .None,
+    /// `gAMA` as the exponent that decodes samples.
+    gamma: Option<f64> = .None,
+    /// `cHRM`: white, red, green and blue `x y` pairs.
+    chroma: Option<[f64; 8]> = .None,
+    /// The EXIF orientation, when it turns or mirrors the picture.
+    turn: Option<u8> = .None,
+}
+
+priv const SIGNATURE: [u8; 8] = b"\x89PNG\r\n\x1a\n"
+
+@derive(Copy)
+pub struct Header { priv w: u64, priv h: u64, priv depth: u8, priv color: u8, priv interlaced: bool }
+
+pub fn Header.layout(h: Header) -> Option<Layout> {
+    if h.interlaced { return .None }
+    match (h.color, h.depth) {
+        (0, 8) => .Some(.Gray8)
+        (0, 16) => .Some(.Gray16)
+        (2, 8) => .Some(.Rgb8)
+        (2, 16) => .Some(.Rgb16)
+        (4, 8) => .Some(.GrayAlpha8)
+        (4, 16) => .Some(.GrayAlpha16)
+        (6, 8) => .Some(.Rgba8)
+        (6, 16) => .Some(.Rgba16)
+        _ => .None
+    }
+}
+
+@inline
+priv fn be32(data: [u8], at: u64) -> u32 { std.bytes.load_u32_be(data, at) }
+
+/// Everything before the pixels are unpacked. When `compact` is true, the concatenated `IDAT`
+/// stream lives in-place at `data[z_start..z_end]`; otherwise `data` is untouched for `read_any`.
+priv struct Parsed { header: Header, tags: Tags, keyed: bool, z_start: u64, z_end: u64 }
+
+/// Shifts `data[src..src + len]` down to `data[dst..dst + len]` in place (`dst <= src`).
+@overflow(wrap)
+priv fn shift_down(mut data: [u8], dst: u64, src: u64, len: u64) {
+    let i: u64 = 0
+    while i + 32 <= len {
+        std.simd.u8x32.store(std.simd.u8x32.load(data, src + i), mut data, dst + i)
+        i += 32
+    }
+    while i + 8 <= len {
+        std.bytes.store_u64_le_slice(mut data, dst + i, std.bytes.load_u64_le(data, src + i))
+        i += 8
+    }
+    while i < len {
+        data[dst + i] = data[src + i]
+        i += 1
+    }
+}
+
+priv fn parse_png_inplace(mut data: [u8]) -> Parsed fails { BadPicture } {
+    if data.len() < 45 || !data[8..16].eq(b"\x00\x00\x00\rIHDR") { fail .Damaged }
+    let header = Header {
+        w: be32(data, 16).to_u64(), h: be32(data, 20).to_u64(),
+        depth: data[24], color: data[25], interlaced: data[28] != 0,
+    }
+    if header.w == 0 || header.h == 0 || header.w > MAX_SIDE || header.h > MAX_SIDE { fail .Damaged }
+    // The compression, filter and interlace methods.
+    if data[26] != 0 || data[27] != 0 || data[28] > 1 { fail .Damaged }
+    let tags = Tags {}
+    let keyed = false
+    let can_compact = header.layout() is .Some(_)
+    let seen_idat = false
+    let z_start: u64 = 0
+    let z_end: u64 = 0
+    let standard = false
+    let at: u64 = 8
+    loop {
+        if data.len() - at < 12 { fail .Damaged }
+        let len = be32(data, at).to_u64()
+        if len > data.len() - at - 12 { fail .Damaged }
+        let end = at + 8 + len
+        let critical = data[at + 4] & 0x20 == 0
+        if critical && std.hash.crc32(data[at + 4..end]) != be32(data, end) { fail .Damaged }
+        let name = data[at + 4..at + 8]
+        if name.eq(b"IDAT") {
+            if can_compact {
+                if !seen_idat {
+                    z_start = at + 8
+                    z_end = end
+                } else {
+                    shift_down(mut data, z_end, at + 8, len)
+                    z_end += len
+                }
+            }
+            seen_idat = true
+        } else if name.eq(b"IEND") {
+            break
+        } else if name.eq(b"iCCP") {
+            // An unreadable iCCP still overrides gAMA/cHRM and reports an unusable profile.
+            tags.icc = .Some(icc_chunk(data[at + 8..end]) ?? [])
+        } else if name.eq(b"sRGB") {
+            standard = true
+        } else if name.eq(b"cICP") && len == 4 {
+            tags.cicp = .Some([data[at + 8], data[at + 9], data[at + 10], data[at + 11]])
+        } else if name.eq(b"gAMA") && len == 4 && be32(data, at + 8) != 0 {
+            tags.gamma = .Some(100000.0 / be32(data, at + 8).to_f64())
+        } else if name.eq(b"cHRM") && len == 32 {
+            let b = at + 8
+            tags.chroma = .Some([
+                be32(data, b).to_f64() * 1.0e-5, be32(data, b + 4).to_f64() * 1.0e-5,
+                be32(data, b + 8).to_f64() * 1.0e-5, be32(data, b + 12).to_f64() * 1.0e-5,
+                be32(data, b + 16).to_f64() * 1.0e-5, be32(data, b + 20).to_f64() * 1.0e-5,
+                be32(data, b + 24).to_f64() * 1.0e-5, be32(data, b + 28).to_f64() * 1.0e-5,
+            ])
+        } else if name.eq(b"eXIf") && !seen_idat {
+            // Browsers ignore one that follows the pixels.
+            tags.turn = exif_turn(data[at + 8..end])
+        } else if name.eq(b"tRNS") {
+            if seen_idat && can_compact { fail .Damaged }
+            keyed = true
+            can_compact = false
+        }
+        at = end + 4
+    }
+    // An sRGB chunk or a profile overrides the older chunks.
+    if standard || tags.icc is .Some(_) {
+        tags.gamma = .None
+        tags.chroma = .None
+    }
+    Parsed { header, tags, keyed, z_start, z_end }
+}
+
+/// The profile in an `iCCP` chunk: a name, a zero, a zero for "deflate", then a zlib stream.
+priv fn icc_chunk(body: [u8]) -> Option<Vec<u8>> {
+    let end = body.find_byte(0, body.len(), 0)
+    if end + 2 > body.len() { return .None }
+    let options = std.compress.deflate.Options { max_out: 16_777_216 }
+    (try std.compress.deflate.inflate_zlib(body[end + 2..], options)).ok()
+}
+
+/// Decodes an already-parsed PNG from its compacted buffer and returns its pixels and colour tags.
+priv fn decode_parsed_png_view(data: [u8], p: Parsed) -> Raster needs { std.tasks.Tasks } fails { BadPicture } {
+    let .Some(layout) = p.header.layout() else { return read_any(data)? }
+    if p.keyed { return read_any(data)? }
+    let (w, h) = (p.header.w, p.header.h)
+    let step = layout.pixel_bytes()
+    let bytes = w * step
+    let stride = bytes + 1
+    let expected = stride * h
+    let z = data[p.z_start..p.z_end]
+    // Deflate can't pack more than 1032 to 1, so a forged size never becomes a big allocation.
+    if expected / 1032 > z.len() { fail .Damaged }
+    let raw = try { image.png.inflate_rows_with_cap(z, expected, expected + SLACK, MAX_CHUNKS)? } catch { _ => fail .Damaged }
+    let rows = raw.view_of_mut()
+    for y in 0..h { if rows[y * stride] > 4 { fail .Damaged } }
+    if expected >= 1 << 20 { unfilter_halves(mut rows, stride, h, step) } else { unfilter(mut rows, stride, h, step) }
+    raw.push_bytes(TAIL)
+    Raster { w, h, layout, data: raw, first: 1, stride }
+}
+
+/// Decodes a PNG and returns its pixels and colour tags.
+priv fn read_png(move data: Vec<u8>) -> (Raster, Tags) needs { std.tasks.Tasks } fails { BadPicture } {
+    let p = parse_png_inplace(mut data.view_of_mut())?
+    let raster = decode_parsed_png_view(data.view_of(), p)?
+    (move raster, move p.tags)
+}
+
+priv const MAX_SIDE: u64 = 65535 * 4
+priv const MAX_CHUNKS: u64 = 1_000_000
+
+/// Pixels without their colour meaning.
+priv struct Raster { w: u64, h: u64, layout: Layout, data: Vec<u8>, first: u64, stride: u64 }
+
+/// Undoes the filters in two parts at once. Rows filtered with None or Sub don't look at the row
+/// above, so the picture can be cut at the first such row past the middle.
+priv fn unfilter_halves(mut raw: [u8], stride: u64, h: u64, step: u64) needs { std.tasks.Tasks } {
+    let cut = (h + 1) / 2
+    while cut < h && raw[cut * stride] > 1 { cut += 1 }
+    if cut * 8 >= h * 7 {
+        unfilter(mut raw, stride, h, step)
+        return
+    }
+    std.tasks.par_for_chunks_mut(mut raw, cut * stride) { _, mut chunk =>
+        let n = chunk.len() / stride
+        unfilter(mut chunk, stride, n, step)
+    }
+}
+
+/// Undoes every scanline's filter in place. Rows keep their leading filter byte.
+priv fn unfilter(mut raw: [u8], stride: u64, h: u64, step: u64) {
+    unfilter_from(mut raw, stride, h, step, 0)
+}
+
+/// Undoes scanline filters in place from row `start_y` through `h - 1`. Rows before `start_y`
+/// must already be unfiltered (so `start_y > 0` uses row `start_y - 1` as its row above).
+priv fn unfilter_from(mut raw: [u8], stride: u64, h: u64, step: u64, start_y: u64) {
+    let bytes = stride - 1
+    let y: u64 = start_y
+    while y < h {
+        let at = y * stride + 1
+        let filter = raw[at - 1]
+        let run = same_filter(raw, y, h, stride)
+        // Rows after the first with one slow filter go through diagonal wavefronts, several at once.
+        if y > 0 && filter >= 3 && bytes >= 48 {
+            let above = at - stride
+            let taken: u64 = match step {
+                1 if run >= 8 => {
+                    image.png_wave8_bpp1(mut raw, at, above, stride, bytes, filter)
+                    8
+                }
+                3 if run >= 8 => {
+                    if filter == 3 {
+                        image.png.wave8_rgb_avg(mut raw, at, above, stride, bytes)
+                    } else {
+                        image.png_wave8_rgb(mut raw, at, above, stride, bytes, filter)
+                    }
+                    8
+                }
+                4 if run >= 8 && filter == 4 => {
+                    image.png_wave8_rgba(mut raw, at, above, stride, bytes, filter)
+                    8
+                }
+                3 if run >= 4 => {
+                    image.png_wave4_rgb(mut raw, at, above, stride, bytes, filter)
+                    4
+                }
+                4 if run >= 4 => {
+                    image.png_wave4_rgba(mut raw, at, above, stride, bytes, filter)
+                    4
+                }
+                6 if run >= 4 && filter == 4 => {
+                    paeth_four_rgb16(mut raw, at, above, stride, bytes)
+                    4
+                }
+                8 if run >= 2 => {
+                    image.png_wave2_bpp8(mut raw, at, above, stride, bytes, filter)
+                    2
+                }
+                _ => 0
+            }
+            if taken > 0 {
+                y += taken
+                continue
+            }
+        }
+        unfilter_row(mut raw, filter, at, stride, bytes, step, y == 0)
+        y += 1
+    }
+}
+
+/// How many rows from `y` on, up to eight, share its filter.
+priv fn same_filter(raw: [u8], y: u64, h: u64, stride: u64) -> u64 {
+    let n: u64 = 1
+    while n < 8 && y + n < h && raw[(y + n) * stride] == raw[y * stride] { n += 1 }
+    n
+}
+
+@overflow(wrap)
+priv fn unfilter_row(mut raw: [u8], filter: u8, at: u64, stride: u64, bytes: u64, step: u64, top: bool) {
+    match filter {
+        1 => for i in step..bytes { raw[at + i] += raw[at + i - step] }
+        2 if top => {}
+        2 => add_above(mut raw, at, at - stride, bytes)
+        3 if top => for i in step..bytes { raw[at + i] += raw[at + i - step] >> 1 }
+        4 if top => for i in step..bytes { raw[at + i] += raw[at + i - step] }
+        3 if step == 2 => image.png_average2(mut raw, at, at, at - stride, bytes)
+        4 if step == 2 => image.png_paeth2(mut raw, at, at, at - stride, bytes)
+        4 if step == 1 => image.png_paeth1(mut raw, at, at, at - stride, bytes)
+        3 | 4 => image.wave_scalar_span(mut raw, at, at - stride, 0, bytes, step, filter)
+        _ => {}
+    }
+}
+
+@overflow(wrap)
+priv fn add_above(mut raw: [u8], at: u64, above: u64, bytes: u64) {
+    let i: u64 = 0
+    while i + 32 <= bytes {
+        (std.simd.u8x32.load(raw, at + i) + std.simd.u8x32.load(raw, above + i)).store(mut raw, at + i)
+        i += 32
+    }
+    while i < bytes {
+        raw[at + i] += raw[above + i]
+        i += 1
+    }
+}
+
+/// Four RGB16 rows one pixel apart. Shifting the reconstructed diagonal by one lane and
+/// inserting the next pixel from above supplies all four predictors.
+@overflow(wrap)
+priv fn paeth_four_rgb16(mut raw: [u8], at: u64, above: u64, stride: u64, bytes: u64) {
+    let second = at + stride
+    let third = second + stride
+    let last = third + stride
+    image.wave_scalar_span(mut raw, at, above, 0, 18, 6, 4)
+    image.wave_scalar_span(mut raw, second, at, 0, 12, 6, 4)
+    image.wave_scalar_span(mut raw, third, second, 0, 6, 6, 4)
+    let zero = std.simd.u8x16.splat(0)
+    let cur = image.pack_pair16(image.load_pair_u64_u8x16(raw, at + 12, second + 6),
+        std.simd.u8x16.alignr(image.load_pair_u64_u8x16(raw, third, third), zero, 8))
+    let diag = image.pack_pair16(image.load_pair_u64_u8x16(raw, above + 12, at + 6),
+        std.simd.u8x16.alignr(image.load_pair_u64_u8x16(raw, second, second), zero, 8))
+    let x: u64 = 18
+    while x + 8 <= bytes {
+        let top = image.load_pair_u64_u8x16(raw, above + x, above + x)
+        let up = std.simd.u8x32.alignr(image.pack_pair16(top, top), cur, 24)
+        let delta = image.pack_pair16(image.load_pair_u64_u8x16(raw, at + x, second + x - 6),
+            image.load_pair_u64_u8x16(raw, third + x - 12, last + x - 18))
+        cur = image.png.paeth32(cur, up, diag) + delta
+        let pixels = std.simd.u8x32.to_array(cur)
+        store_six(mut raw, at + x, second + x - 6, std.simd.u8x16.load(pixels, 0))
+        store_six(mut raw, third + x - 12, last + x - 18, std.simd.u8x16.load(pixels, 16))
+        diag = up
+        x += 6
+    }
+    image.wave_scalar_span(mut raw, at, above, x, bytes, 6, 4)
+    image.wave_scalar_span(mut raw, second, at, x - 6, bytes, 6, 4)
+    image.wave_scalar_span(mut raw, third, second, x - 12, bytes, 6, 4)
+    image.wave_scalar_span(mut raw, last, third, x - 18, bytes, 6, 4)
+}
+
+/// Writes the low six bytes of each half.
+@inline(always)
+priv fn store_six(mut raw: [u8], a: u64, b: u64, v: simd<u8, 16>) {
+    let tmp = std.simd.u8x16.to_array(v)
+    std.bytes.store_u32_le_slice(mut raw, a, std.bytes.load_u32_le(tmp, 0))
+    std.bytes.store_u16_le_slice(mut raw, a + 4, std.bytes.load_u32_le(tmp, 4).to_u16())
+    std.bytes.store_u32_le_slice(mut raw, b, std.bytes.load_u32_le(tmp, 8))
+    std.bytes.store_u16_le_slice(mut raw, b + 4, std.bytes.load_u32_le(tmp, 12).to_u16())
+}

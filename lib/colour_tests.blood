@@ -1,0 +1,129 @@
+namespace lacra
+
+priv const NOTHING: ColourNames = ColourNames { matrix: "", transfer: "", primaries: "", full_range: false }
+priv const FULL_HD: FrameShape = FrameShape { w: 1920, h: 1080, depth: 10, sub_x: 1, sub_y: 1, gray: false }
+
+priv fn hdr_tags(transfer: str) -> ColourNames {
+    ColourNames { matrix: "bt2020nc", transfer: transfer.clone(), primaries: "bt2020", full_range: false }
+}
+
+test "a file's tags fill in for missing flags, and flags beat tags" {
+    let tagged = YuvProfile.new(NOTHING, hdr_tags("smpte2084"), FULL_HD)?
+    let told = YuvProfile.new(hdr_tags("pq"), NOTHING, FULL_HD)?
+    assert tagged.tone.is_hdr() && told.tone.is_hdr()
+    assert tagged.to_rgb.near(told.to_rgb, 0.0)
+    let overruled = ColourNames { transfer: "unspecified", ..NOTHING }
+    assert !YuvProfile.new(overruled, hdr_tags("smpte2084"), FULL_HD)?.tone.is_hdr()
+    let unknown = ColourNames { matrix: "unknown", transfer: "unknown", primaries: "unknown", full_range: false }
+    assert !YuvProfile.new(NOTHING, unknown, FULL_HD)?.tone.is_hdr()
+    assert (try YuvProfile.new(NOTHING, ColourNames { matrix: "ictcp", ..NOTHING }, FULL_HD)) is .Err(_)
+    assert (try YuvProfile.new(NOTHING, hdr_tags("smpte428"), FULL_HD)) is .Err(_)
+}
+
+test "every convertible name ffprobe prints is understood" {
+    for name in ["gbr", "bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc", "chroma-derived-nc"] {
+        assert (try YuvProfile.new(NOTHING, ColourNames { matrix: name.clone(), ..NOTHING }, FULL_HD)) is .Ok(_)
+    }
+    for name in ["bt709", "gamma22", "gamma28", "smpte170m", "smpte240m", "linear", "log100", "log316", "iec61966-2-4",
+        "bt1361e", "iec61966-2-1", "bt2020-10", "bt2020-12", "smpte2084", "arib-std-b67"] {
+        assert (try YuvProfile.new(NOTHING, hdr_tags(name), FULL_HD)) is .Ok(_)
+    }
+    for name in ["bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020", "smpte431", "smpte432", "ebu3213"] {
+        assert (try YuvProfile.new(NOTHING, ColourNames { primaries: name.clone(), ..NOTHING }, FULL_HD)) is .Ok(_)
+    }
+}
+
+/// Pixels go in as 16-bit G, B and R, eight of the same one to fill a vector.
+priv fn hdr_light(transfer: str, r: f64, g: f64, b: f64) -> [f64; 3] fails { UnknownColour } {
+    let shape = FrameShape { w: 8, h: 1, depth: 16, sub_x: 0, sub_y: 0, gray: false }
+    let frame = Frame.new()
+    for v in [g, b, r] {
+        for _ in 0..8 { frame.data.push_u16_le(std.f64.round(v * 65535.0).to_u16()) }
+    }
+    frame.data.push_bytes(TAIL)
+    let names = ColourNames { matrix: "gbr", transfer: transfer.clone(), primaries: "bt2020", full_range: true }
+    let profile = YuvProfile.new(names, NOTHING, shape)?
+    let pair = FramePair { shapes: (shape, shape), profiles: (profile.clone(), move profile), a: move frame, b: Frame.new() }
+    let (x, y, z) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    pair.linear(0, 0, 0, mut x, mut y, mut z)
+    [x[5].to_f64(), y[5].to_f64(), z[5].to_f64()]
+}
+
+/// Linear sRGB captured from Cloudinary's reference, in units of each curve's peak. Its matrices are
+/// rounded to an ICC profile's 16 fractional bits, hence the slack.
+test "HDR light matches the reference" {
+    for (transfer, peak, r, g, b, want) in [
+        ("smpte2084", 10000.0f64, 1.0f64, 0.0f64, 0.0f64, [1.66054702f64, -0.124587066, -0.018109588]),
+        ("smpte2084", 10000.0, 0.2, 0.4, 0.6, [-0.00328063359, 0.00344180153, 0.0269666128]),
+        ("arib-std-b67", 1000.0, 0.0, 1.0, 0.0, [-0.543699503, 1.04818296, -0.0930580199]),
+        ("arib-std-b67", 1000.0, 0.2, 0.4, 0.6, [-0.0100603653, 0.031332247, 0.0747238249]),
+    ] {
+        let got = hdr_light(transfer, r, g, b)?
+        for i in 0..3 { assert std.f64.abs(got[i] * 255.0 / peak - want[i]) < 1.0e-4 }
+    }
+}
+
+priv fn chunk(mut png: Vec<u8>, name: str, body: [u8]) {
+    png.push_u32_be(body.len().to_u32())
+    let from = png.len()
+    png.push_bytes(std.bytes.of_str(name))
+    png.push_bytes(body)
+    png.push_u32_be(std.hash.crc32(png.view_of()[from..]))
+}
+
+/// The colour tags of a PNG with these `cICP` codes among older ones that disagree.
+priv fn cicp_tags(codes: [u8; 4]) -> Tags fails { BadPicture } {
+    let png: Vec<u8> = []
+    png.push_bytes(SIGNATURE)
+    chunk(mut png, "IHDR", b"\x00\x00\x00\x08\x00\x00\x00\x01\x10\x02\x00\x00\x00")
+    chunk(mut png, "cICP", codes)
+    chunk(mut png, "gAMA", b"\x00\x01\x86\xa0")
+    chunk(mut png, "sRGB", b"\x00")
+    chunk(mut png, "IEND", [])
+    let tags = parse_png_inplace(mut png.view_of_mut())?.tags
+    // A profile that can't be read, so using it would show.
+    tags.icc = .Some([0])
+    tags
+}
+
+test "a PNG's cICP chunk beats its other colours and gives the light of video, but for the SDR curve" {
+    for (code, transfer) in [(16u8, "smpte2084"), (18, "arib-std-b67"), (1, "iec61966-2-1"), (13, "iec61966-2-1")] {
+        let .Some(profile) = profile_of(cicp_tags([9, code, 0, 1])?, false) else { return assert false }
+        assert Profile.is_hdr(profile) == (code >= 16)
+        let data: Vec<u8> = []
+        for _ in 0..8 { for v in [0.2f64, 0.4, 0.6] { data.push_u16_be(std.f64.round(v * 65535.0).to_u16()) } }
+        data.push_bytes(TAIL)
+        let still = Picture { w: 8, h: 1, layout: .Rgb16, data, first: 0, stride: 48, profile }
+        let (r, g, b) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+        still.linear(0, 0, .None, mut r, mut g, mut b)
+        let want = hdr_light(transfer, 0.2, 0.4, 0.6)?
+        for (got, w) in [(r[5], want[0]), (g[5], want[1]), (b[5], want[2])] { assert std.f64.abs(got.to_f64() - w) < 1.0e-6 }
+    }
+    // Reserved, not RGB, and narrow range.
+    for codes in [[3u8, 13, 0, 1], [9, 16, 9, 1], [9, 16, 0, 0]] { assert profile_of(cicp_tags(codes)?, false) is .None }
+}
+
+test "a corrupt PNG iCCP chunk reports an unusable profile and clears gAMA" {
+    let png: Vec<u8> = []
+    png.push_bytes(SIGNATURE)
+    chunk(mut png, "IHDR", b"\x00\x00\x00\x08\x00\x00\x00\x01\x08\x02\x00\x00\x00")
+    chunk(mut png, "gAMA", b"\x00\x01\x86\xa0")
+    chunk(mut png, "iCCP", b"bad\x00\x00not_zlib")
+    chunk(mut png, "IEND", [])
+    let tags = parse_png_inplace(mut png.view_of_mut())?.tags
+    assert tags.gamma is .None
+    assert profile_of(tags, false) is .None
+}
+
+test "monochrome frames stay gray under the Identity matrix" {
+    let shape = FrameShape { w: 8, h: 1, depth: 8, sub_x: 0, sub_y: 0, gray: true }
+    let frame = Frame.new()
+    for _ in 0..8 { frame.data.push_byte(180u8) }
+    frame.data.push_bytes(TAIL)
+    let names = ColourNames { matrix: "identity", transfer: "linear", primaries: "709", full_range: true }
+    let profile = YuvProfile.new(names, NOTHING, shape)?
+    let pair = FramePair { shapes: (shape, shape), profiles: (profile.clone(), move profile), a: move frame, b: Frame.new() }
+    let (r, g, b) = ([0.0f32; 8], [0.0f32; 8], [0.0f32; 8])
+    pair.linear(0, 0, 0, mut r, mut g, mut b)
+    assert r[0] > 0.7 && r[0] == g[0] && g[0] == b[0]
+}

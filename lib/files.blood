@@ -1,0 +1,420 @@
+/// Opening pictures: which reader a file needs, and what its colours mean.
+namespace lacra
+
+/// A file that opened but isn't a usable picture.
+pub struct Unreadable { path: str, why: BadPicture }
+
+/// Resolves a picture's colour profile from its tags, warning once if they can't be used.
+priv fn resolve_profile(path: str, tags: Tags, layout: Layout, managed: bool) -> Profile needs { std.sys.Stdio } {
+    let gray = layout is .Gray8 | .Gray16 | .GrayAlpha8 | .GrayAlpha16
+    if !managed {
+        Profile.uniform(.Srgb)
+    } else if profile_of(tags, gray) is .Some(p) {
+        p
+    } else {
+        std.sys.Stdio.eprintln("warning: $path: can't use the embedded colour profile, assuming sRGB")
+        Profile.uniform(.Srgb)
+    }
+}
+
+/// A file read from disk; eligible opaque PNGs defer inflate to the streaming pipeline, while
+/// everything else finishes decoding inside the parallel load step.
+priv enum Prepped {
+    StreamPng { data: Vec<u8>, parsed: Parsed, layout: Layout, profile: Profile }
+    Ready { pic: Picture, turn: Option<u8> }
+}
+
+pub fn Prepped.is_hdr(p: Prepped) -> bool {
+    match p {
+        .StreamPng { profile, .. } => Profile.is_hdr(profile)
+        .Ready { pic, .. } => Profile.is_hdr(pic.profile)
+    }
+}
+
+pub fn Prepped.turn(p: Prepped) -> Option<u8> {
+    match p {
+        .StreamPng { parsed, .. } => parsed.tags.turn
+        .Ready { turn, .. } => turn
+    }
+}
+
+/// The size of a `w` by `h` picture once it is turned.
+priv fn shown_size(w: u64, h: u64, turn: Option<u8>) -> (u64, u64) { if turn is .Some(t) && t >= 5 { (h, w) } else { (w, h) } }
+
+/// Where the pixel is stored that EXIF orientation `turn` shows at `x`, `y`. The picture is stored `w` by `h`.
+@inline
+priv fn stored_at(x: u64, y: u64, w: u64, h: u64, turn: u8) -> (u64, u64) {
+    let (u, v) = if turn >= 5 { (y, x) } else { (x, y) }
+    (if turn is 2 | 3 | 7 | 8 { w - 1 - u } else { u }, if turn is 3 | 4 | 6 | 7 { h - 1 - v } else { v })
+}
+
+/// `pic` as EXIF orientation `turn` says to show it.
+priv fn turn_picture(pic: Picture, turn: u8) -> Picture needs { std.tasks.Tasks } {
+    let (w, h) = shown_size(pic.w, pic.h, .Some(turn))
+    let step = pic.layout.pixel_bytes()
+    let stride = w * step
+    let data = Vec.filled(stride * h + SLACK, 0u8)
+    std.tasks.par_for_chunks_mut(mut data[0..stride * h], stride * 16) { band, mut rows =>
+        for i in 0..rows.len() / step {
+            let (from_x, from_y) = stored_at(i % w, band * 16 + i / w, pic.w, pic.h, turn)
+            let from = pic.first + from_y * pic.stride + from_x * step
+            for c in 0..step { rows[i * step + c] = pic.data[from + c] }
+        }
+    }
+    Picture { w, h, layout: pic.layout, data, first: 0, stride, profile: pic.profile.clone() }
+}
+
+priv fn turn_map<T: std.Copy>(map: [T], w: u64, h: u64, turn: u8) -> Vec<T> {
+    let (across, down) = shown_size(w, h, .Some(turn))
+    let out: Vec<T> = Vec.with_capacity(map.len())
+    for y in 0..down {
+        for x in 0..across {
+            let (from_x, from_y) = stored_at(x, y, w, h, turn)
+            out.push(map[from_y * w + from_x].clone())
+        }
+    }
+    out
+}
+
+/// Turns a finished map, unless it is empty, and the brightness it is drawn over.
+priv fn turn_maps(mut map: Vec<f32>, mut gray: Vec<u8>, mut w: u64, mut h: u64, turn: u8) {
+    if !map.is_empty() { map = turn_map(map, w, h, turn) }
+    if !gray.is_empty() { gray = turn_map(gray, w, h, turn) }
+    if turn >= 5 { std.mem.swap(mut w, mut h) }
+}
+
+/// Turns each side by its own EXIF orientation only when the two notes disagree. When both share
+/// one note, returns it so maps (`heat`, `butteraugli`) can still be turned upright at the end.
+priv fn orient_pair(original: str, move a: Prepped, copy: str, move b: Prepped) -> (Prepped, Prepped, Option<u8>)
+    needs { std.tasks.Tasks }
+    fails { Unreadable }
+{
+    let turn = a.turn()
+    if turn == b.turn() { return (move a, move b, turn) }
+    (upright(original, move a)?, upright(copy, move b)?, .None)
+}
+
+priv fn upright(path: str, move p: Prepped) -> Prepped needs { std.tasks.Tasks } fails { Unreadable } {
+    let .Some(turn) = p.turn() else { return move p }
+    .Ready { pic: turn_picture(finish_prepped(path, move p)?, turn), turn: .None }
+}
+
+priv fn prep_picture(path: str, managed: bool, workers: u64) -> Prepped
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks }
+    fails { std.sys.IoError, Unreadable }
+{
+    if is_video(path) == .Some(true) { fail Unreadable { path: path.clone(), why: .Video } }
+    let data = std.sys.Fs.read(path)?
+    let (raster, tags) = if data.view_of().starts_with(SIGNATURE) {
+        let parsed = parse_png_inplace(mut data.view_of_mut()) catch { why => fail Unreadable { path: path.clone(), why } }
+        if workers >= 4 && !parsed.keyed {
+            if parsed.header.layout() is .Some(layout) {
+                let z = data.view_of()[parsed.z_start..parsed.z_end]
+                if can_stream_side(parsed.header.w, parsed.header.h, layout, z) {
+                    let profile = resolve_profile(path, parsed.tags, layout, managed)
+                    return .StreamPng { data: move data, parsed: move parsed, layout, profile }
+                }
+            }
+        }
+        let raster = decode_parsed_png_view(data.view_of(), parsed) catch { why => fail Unreadable { path: path.clone(), why } }
+        (move raster, move parsed.tags)
+    } else {
+        if is_jxl(data) || is_avif(data) { data = png_from_ffmpeg(path, data)? }
+        read_picture(move data) catch { why => fail Unreadable { path: path.clone(), why } }
+    }
+    let profile = resolve_profile(path, tags, raster.layout, managed)
+    let Raster { w, h, layout, data, first, stride } = raster
+    .Ready { pic: Picture { w, h, layout, data, first, stride, profile }, turn: tags.turn }
+}
+
+priv fn finish_prepped(path: str, move prepped: Prepped) -> Picture
+    needs { std.tasks.Tasks }
+    fails { Unreadable }
+{
+    match move prepped {
+        .Ready { pic, .. } => move pic
+        .StreamPng { data, parsed, layout: _, profile } => {
+            let raster = decode_parsed_png_view(data.view_of(), parsed) catch { why => fail Unreadable { path: path.clone(), why } }
+            let Raster { w, h, layout, data, first, stride } = raster
+            Picture { w, h, layout, data, first, stride, profile: move profile }
+        }
+    }
+}
+
+priv fn read_non_png(data: [u8]) -> (Raster, Tags) fails { BadPicture } {
+    if data.starts_with(b"PF") || data.starts_with(b"Pf") { return (read_pfm(data)?, Tags {}) }
+    let jpeg = data.starts_with(b"\xff\xd8")
+    let turn = if jpeg { jpeg_orientation(data) } else { webp_orientation(data) }
+    (read_any(data)?, Tags { icc: if jpeg { jpeg_icc(data) } else { webp_icc(data) }, turn })
+}
+
+priv fn is_jxl(data: [u8]) -> bool { data.starts_with(b"\xff\x0a") || data.starts_with(b"\x00\x00\x00\x0cJXL ") }
+
+priv fn is_avif(data: [u8]) -> bool { has_brand(data, ["avif", "avis"]) }
+
+/// Whether an MP4-like file names one of `brands` as what it is or can be read as.
+priv fn has_brand(data: [u8], brands: [str]) -> bool {
+    if data.len() < 12 || !data[4..8].eq(b"ftyp") { return false }
+    let end = std.num.min(be32(data, 0).to_u64(), data.len())
+    for brand in brands {
+        if data[8..12].eq(brand) { return true }
+        let at: u64 = 16
+        while at + 4 <= end {
+            if data[at..at + 4].eq(brand) { return true }
+            at += 4
+        }
+    }
+    false
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?.kind is .File } catch { std.sys.IoError { .. } => false }
+}
+
+/// The first picture of a file that no Blood decoder reads yet, upright, as a PNG at its full depth.
+/// `data` is what `path` held, for when `path` can't be read twice.
+priv fn png_from_ffmpeg(path: str, data: [u8]) -> Vec<u8>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Unreadable }
+{
+    let regular = is_regular_file(path)
+    // Reading AVIF takes seeking, so ffmpeg has to keep what comes through the pipe. It calls
+    // starting with nothing kept an error, hence `fatal`.
+    let (loud, from) = if regular { ("error", "file:$path") } else if is_avif(data) { ("fatal", "cache:pipe:0") } else { ("error", "pipe:0") }
+    let ffmpeg = std.sys.command("ffmpeg")
+    ffmpeg.args = ["-v", loud, "-nostdin", "-i", from, "-map", "0:v:0", "-frames:v", "1",
+        "-sws_flags", "full_chroma_int+accurate_rnd", "-c:v", "png", "-compression_level", "0", "-f", "image2pipe", "-"]
+    ffmpeg.stderr = .Inherit
+    if regular {
+        let run = std.sys.run_bytes(ffmpeg, 1 << 32)?
+        if !(run.status is .Code { code: 0 }) || run.truncated { fail Unreadable { path: path.clone(), why: .Damaged } }
+        return run.stdout
+    }
+    let guard = std.sys.ignore_sigpipe_scoped() catch { std.os.Errno { .. } => fail Unreadable { path: path.clone(), why: .Damaged } }
+    defer std.sys.SigpipeGuard.restore(move guard)
+    let child = std.sys.spawn_stdin(ffmpeg)?
+    let out = std.bytes.Bytes.new()
+    let wrote_all = {
+        errdefer std.sys.PipeChild.abort(move child)
+        let ok = try { child.write_all(data)?; true } catch { std.sys.IoError { kind: .BrokenPipe, .. } => false, e => fail e }
+        child.close_stdin()
+        while child.read_some(mut out)? > 0 {
+            if out.len() > 1 << 32 { fail Unreadable { path: path.clone(), why: .Damaged } }
+        }
+        ok
+    }
+    let status = std.sys.PipeChild.close_exit(move child)?
+    if !(status is .Code { code: 0 }) || (!wrote_all && out.is_empty()) { fail Unreadable { path: path.clone(), why: .Damaged } }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Picks the reader by the file's first bytes, not its name.
+priv fn read_picture(move data: Vec<u8>) -> (Raster, Tags) needs { std.tasks.Tasks } fails { BadPicture } {
+    if data.view_of().starts_with(SIGNATURE) { return read_png(move data)? }
+    read_non_png(data)?
+}
+
+/// Any format the `image` package reads, as 8-bit RGBA.
+priv fn read_any(data: [u8]) -> Raster fails { BadPicture } {
+    let pixels: Vec<u8> = []
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS, max_chunks: MAX_CHUNKS }
+    let header = try {
+        let header = image.inspect(data, caps)?
+        pixels = Vec.with_capacity(header.w.to_u64() * header.h.to_u64() * 4 + SLACK)
+        image.decode_into(data, caps, mut pixels)?
+    } catch {
+        image.Error.Unsupported => fail .Unsupported
+        _ => fail .Damaged
+    }
+    pixels.push_bytes(TAIL)
+    Raster { w: header.w.to_u64(), h: header.h.to_u64(), layout: .Rgba8, data: pixels, first: 0, stride: header.w.to_u64() * 4 }
+}
+
+/// Parses a PFM header and returns `(w, h, channels, big_endian, pixel_offset)`.
+priv fn pfm_header(data: [u8]) -> (u64, u64, u64, bool, u64) fails { BadPicture } {
+    let at: u64 = 2
+    let words: Vec<str> = []
+    while words.len() < 3 {
+        while at < data.len() && data[at] <= ' ' { at += 1 }
+        let from = at
+        while at < data.len() && data[at] > ' ' { at += 1 }
+        words.push(std.text.from_utf8_slice(data[from..at]) ?? fail .Damaged)
+    }
+    if at + 1 < data.len() && data[at] == '\r' && data[at + 1] == '\n' {
+        at += 2
+    } else if at < data.len() && data[at] <= ' ' {
+        at += 1
+    } else {
+        fail .Damaged
+    }
+    let w = std.num.parse_u64(words[0]) ?? 0
+    let h = std.num.parse_u64(words[1]) ?? 0
+    let scale = std.num.parse_f64(words[2]) ?? fail .Damaged
+    if !std.f64.is_finite(scale) || scale == 0.0 { fail .Damaged }
+    let channels: u64 = if data[1] == 'F' { 3 } else { 1 }
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || data.len() < at || data.len() - at < w * h * channels * 4 { fail .Damaged }
+    (w, h, channels, scale > 0.0, at)
+}
+
+/// Portable float maps: `PF` or `Pf`, the size, a scale whose sign gives the byte order, then rows
+/// from the bottom up. libjxl reads the values as sRGB and not as linear light, so this does too.
+priv fn read_pfm(data: [u8]) -> Raster fails { BadPicture } {
+    let (w, h, channels, big_endian, at) = pfm_header(data)?
+    let row_bytes = w * channels * 4
+    let out: Vec<u8> = Vec.with_capacity(w * h * 12 + SLACK)
+    for y in 0..h {
+        let row = at + (h - 1 - y) * row_bytes
+        for i in 0..w * 3 {
+            let raw = std.bytes.load_u32_le(data, row + (if channels == 3 { i } else { i / 3 }) * 4)
+            let bits = if big_endian { raw.swap_bytes() } else { raw }
+            if !std.f32.is_finite(std.f32.from_bits(bits)) { fail .Damaged }
+            out.push_u32_le(bits)
+        }
+    }
+    out.push_bytes(TAIL)
+    Raster { w, h, layout: .Float, data: out, first: 0, stride: w * 12 }
+}
+
+/// A chunk of a WebP that counts only when `flag` in the `VP8X` header announces it. An announced
+/// chunk that isn't all there comes back empty.
+priv fn webp_chunk(data: [u8], flag: u8, name: [u8]) -> Option<[u8]> from { data } {
+    if data.len() <= 20 || !data.starts_with(b"RIFF") || !data[8..16].eq(b"WEBPVP8X") || data[20] & flag == 0 {
+        return .None
+    }
+    let at: u64 = 12
+    while at + 8 <= data.len() {
+        let len = std.bytes.load_u32_le(data, at + 4).to_u64()
+        if len > data.len() - at - 8 { break }
+        if data[at..at + 4].eq(name) { return .Some(data[at + 8..at + 8 + len]) }
+        // Chunks are padded to an even length.
+        at += 8 + len + (len & 1)
+    }
+    .Some(data[0..0])
+}
+
+/// A broken profile comes back empty, so it is reported like any unreadable one.
+priv fn webp_icc(data: [u8]) -> Option<Vec<u8>> {
+    let icc: Vec<u8> = []
+    icc.push_bytes(webp_chunk(data, 0x20, b"ICCP")?)
+    .Some(icc)
+}
+
+priv fn webp_orientation(data: [u8]) -> Option<u8> {
+    let exif = webp_chunk(data, 0x08, b"EXIF")?
+    // Some programs leave the start of a JPEG's segment on.
+    exif_turn(if exif.starts_with(b"Exif\x00\x00") { exif[6..] } else { exif })
+}
+
+/// Advances past `0xFF` fill bytes before a JPEG marker, returning the marker byte's position.
+priv fn jpeg_marker_at(data: [u8], at: u64) -> Option<u64> {
+    if at >= data.len() || data[at] != 0xff { return .None }
+    let p = at + 1
+    while p < data.len() && data[p] == 0xff { p += 1 }
+    if p < data.len() { .Some(p) } else { .None }
+}
+
+/// The code and body of the JPEG segment at or after `at`, which moves past it. None at the picture data.
+priv fn next_segment(data: [u8], mut at: u64) -> Option<(u8, [u8])> from { data } {
+    while jpeg_marker_at(data, at) is .Some(m) {
+        let code = data[m]
+        if code == 0xda || code == 0xd9 { return .None }
+        if code == 0x01 || (code >= 0xd0 && code <= 0xd8) {
+            at = m + 1
+            continue
+        }
+        if m + 3 > data.len() { return .None }
+        let len = be16(data, m + 1).to_u64()
+        if len < 2 || m + 1 + len > data.len() { return .None }
+        at = m + 1 + len
+        return .Some((code, data[m + 3..at]))
+    }
+    .None
+}
+
+/// Joins the `APP2` segments that carry a JPEG's profile. Incomplete or out-of-order pieces come
+/// back empty, so they are reported like any unreadable profile.
+priv fn jpeg_icc(data: [u8]) -> Option<Vec<u8>> {
+    if !data.starts_with(b"\xff\xd8") { return .None }
+    let icc: Vec<u8> = []
+    let seen = false
+    let broken = false
+    let next: u64 = 1
+    let total: u64 = 0
+    let at: u64 = 2
+    while next_segment(data, mut at) is .Some((code, body)) {
+        if code != 0xe2 || !body.starts_with(b"ICC_PROFILE\x00") { continue }
+        seen = true
+        if broken { continue }
+        let count = if body.len() > 14 { body[13].to_u64() } else { 0 }
+        if count == 0 || (total != 0 && total != count) || body[12].to_u64() != next {
+            broken = true
+            continue
+        }
+        total = count
+        icc.push_bytes(body[14..])
+        next += 1
+    }
+    if !seen { .None } else if broken || next - 1 != total || icc.is_empty() { .Some([]) } else { .Some(icc) }
+}
+
+test "jpeg_icc skips 0xFF fill bytes and rejects missing or out-of-order ICC chunks" {
+    let ok: Vec<u8> = []
+    ok.push_bytes(b"\xff\xd8\xff\xff\xe2\x00\x13ICC_PROFILE\x00\x01\x01abc\xff\xd9")
+    assert jpeg_icc(ok.view_of()) is .Some(icc) && icc.view_of().eq(b"abc")
+    let trunc: Vec<u8> = []
+    trunc.push_bytes(b"\xff\xd8\xff\xe2\x00\x13ICC_PROFILE\x00\x01\x02abc\xff\xd9")
+    assert jpeg_icc(trunc.view_of()) is .Some(empty) && empty.is_empty()
+    let swapped: Vec<u8> = []
+    swapped.push_bytes(b"\xff\xd8\xff\xe2\x00\x12ICC_PROFILE\x00\x02\x02ab\xff\xe2\x00\x12ICC_PROFILE\x00\x01\x02cd\xff\xd9")
+    assert jpeg_icc(swapped.view_of()) is .Some(out_of_order) && out_of_order.is_empty()
+}
+
+test "read_pfm rejects NaN and infinite samples" {
+    let hdr = b"Pf\n1 1\n-1.0\n"
+    for bits in [0x7fc0_0000u32, 0x7f80_0000u32, 0xff80_0000u32] {
+        let pfm: Vec<u8> = []
+        pfm.push_bytes(hdr)
+        pfm.push_u32_le(bits)
+        assert (try read_pfm(pfm.view_of())) is .Err(.Damaged)
+    }
+    let ok: Vec<u8> = []
+    ok.push_bytes(hdr)
+    ok.push_u32_le(0x3f00_0000u32)
+    assert (try read_pfm(ok.view_of())) is .Ok(_)
+}
+
+test "read_pfm accepts CRLF and space headers and rejects non-finite or zero scales" {
+    let lf: Vec<u8> = []
+    lf.push_bytes(b"Pf\n1 1\n-1.0\n")
+    lf.push_u32_le(0x3f00_0000u32)
+    let want = read_pfm(lf.view_of())?.data
+    for hdr in ["Pf\r\n1 1\r\n-1.0\r\n", "Pf\n1 1\n-1.0 "] {
+        let pfm: Vec<u8> = []
+        pfm.push_bytes(std.bytes.of_str(hdr))
+        pfm.push_u32_le(0x3f00_0000u32)
+        assert read_pfm(pfm.view_of())?.data == want
+    }
+    for bad in ["Pf\n1 1\n0.0\n", "Pf\n1 1\n-0.0\n", "Pf\n1 1\nNaN\n", "Pf\n1 1\ninf\n", "Pf\n1 1\nnope\n"] {
+        let pfm: Vec<u8> = []
+        pfm.push_bytes(std.bytes.of_str(bad))
+        pfm.push_u32_le(0x3f00_0000u32)
+        assert (try read_pfm(pfm.view_of())) is .Err(.Damaged)
+    }
+}
+
+test "a WebP profile is its ICCP chunk, and empty when that chunk overruns the file" {
+    let webp: Vec<u8> = []
+    webp.push_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x20\x00\x00\x00\x00\x00\x00\x00\x00\x00ICCP\x03\x00\x00\x00abc\x00")
+    assert webp_icc(webp.view_of()) is .Some(icc) && icc.view_of().eq(b"abc")
+    assert webp_icc(webp[0..webp.len() - 2]) is .Some(cut) && cut.is_empty()
+}
+
+test "a WebP's orientation counts only when VP8X announces it" {
+    let webp: Vec<u8> = []
+    webp.push_bytes(b"RIFF\x00\x00\x00\x00WEBPVP8X\x0a\x00\x00\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00EXIF\x20\x00\x00\x00")
+    // The EXIF data of a JPEG's segment, with the six bytes that start it.
+    webp.push_bytes(oriented(b"\xff\xd8", 6)[6..38])
+    assert webp_orientation(webp) == .Some(6u8)
+    webp[20] = 0
+    assert webp_orientation(webp) is .None
+}

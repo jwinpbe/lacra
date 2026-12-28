@@ -1,0 +1,461 @@
+/// Decoded pictures, kept as the decoder left them, and how their rows become linear RGB.
+namespace lacra
+
+/// How a picture's bytes hold its samples. The 16-bit ones are big-endian, as PNG stores them, and
+/// alpha is not premultiplied. `Float` is linear sRGB as three little-endian `f32`s.
+@derive(Copy, Eq)
+pub enum Layout { Gray8, GrayAlpha8, Rgb8, Rgba8, Gray16, GrayAlpha16, Rgb16, Rgba16, Float }
+
+pub fn Layout.pixel_bytes(l: Layout) -> u64 {
+    match l {
+        .Gray8 => 1
+        .GrayAlpha8 | .Gray16 => 2
+        .Rgb8 => 3
+        .Rgba8 | .GrayAlpha16 => 4
+        .Rgb16 => 6
+        .Rgba16 => 8
+        .Float => MAX_PIXEL_BYTES
+    }
+}
+
+pub fn Layout.has_alpha(l: Layout) -> bool { l is .GrayAlpha8 | .Rgba8 | .GrayAlpha16 | .Rgba16 }
+
+/// From encoded RGB to linear sRGB.
+priv struct Profile { tones: Vec<Tone>, mix: Option<Matrix> }
+
+/// Every channel through one curve.
+pub fn Profile.uniform(move tone: Tone) -> Profile { Profile { tones: [move tone], mix: .None } }
+
+pub fn Profile.is_hdr(p: Profile) -> bool { p.tones[0].is_hdr() }
+
+/// Makes all the light `by` times as strong.
+pub fn Profile.scale(mut p: Profile, by: f64) { p.mix = .Some((p.mix ?? IDENTITY).times(Matrix.diagonal([by; 3]))) }
+
+/// Largest pixel size across all [[Layout]]s (`Float`: three `f32` channels).
+priv const MAX_PIXEL_BYTES: u64 = 12
+/// Bytes a picture keeps after its last row: up to `LANES - 1` rounded-up pixels at
+/// [[MAX_PIXEL_BYTES]] plus the 16-byte vector read slack in [[linear_raw]].
+priv const SLACK: u64 = (LANES - 1) * MAX_PIXEL_BYTES + 16
+priv const TAIL: [u8; 100] = [0; 100]
+
+pub struct Picture {
+    priv w: u64,
+    priv h: u64,
+    priv layout: Layout,
+    /// Rows of `stride` bytes from `first` on, then at least [[SLACK]] more bytes.
+    priv data: Vec<u8>,
+    priv first: u64,
+    priv stride: u64,
+    priv profile: Profile,
+}
+
+/// Whether some pixel is not fully opaque.
+pub fn Picture.see_through(p: Picture) -> bool {
+    let (step, at, size): (u64, u64, u64) = match p.layout {
+        .GrayAlpha8 => (2, 1, 1)
+        .Rgba8 => (4, 3, 1)
+        .GrayAlpha16 => (4, 2, 2)
+        .Rgba16 => (8, 6, 2)
+        _ => return false
+    }
+    // Sixteen pixels at a time: OR in ones everywhere but alpha, and anything short of all ones
+    // is a translucent pixel.
+    let keep = [255u8; 32]
+    for i in 0..32 { if i % step >= at && i % step < at + size { keep[i] = 0 } }
+    let color = std.simd.u8x32.from_array(keep)
+    for y in 0..p.h {
+        let row = p.data.view_of()[p.first + y * p.stride..p.first + y * p.stride + p.w * step]
+        let i: u64 = 0
+        while i + 32 <= row.len() {
+            if ((std.simd.u8x32.load(row, i) | color) == 255u8).bitmask() != std.u32.MAX { return true }
+            i += 32
+        }
+        while i < row.len() {
+            if row[i] | keep[i % 32] != 255 { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+/// The copy's side alone, for an original whose [[level_pyramid]] is already made.
+impl Rows for Picture {
+    fn width(s: Picture) -> u64 { s.w }
+    fn height(s: Picture) -> u64 { s.h }
+    fn linear(s: Picture, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+        s.linear(y, x, .None, mut r, mut g, mut b)
+    }
+}
+
+/// Two pictures of one size, ready to compare. `background` is the gray both are blended onto, in
+/// encoded values, when either has transparency.
+@derive(Copy)
+priv struct Duo { a: view Picture, b: view Picture, background: Option<f32> }
+
+impl Rows for Duo {
+    fn width(s: Duo) -> u64 { s.a.w }
+    fn height(s: Duo) -> u64 { s.a.h }
+    fn linear(s: Duo, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+        if which == 0 {
+            s.a.linear(y, x, s.background, mut r, mut g, mut b)
+        } else {
+            s.b.linear(y, x, s.background, mut r, mut g, mut b)
+        }
+    }
+}
+
+@inline
+pub fn Picture.linear(p: Picture, y: u64, x: u64, background: Option<f32>, mut r: [f32], mut g: [f32], mut b: [f32]) {
+    linear_raw(p.data.view_of(), p.first, p.stride, p.layout, p.profile.tones.view_of(), p.profile.mix, y, x, background, mut r, mut g, mut b)
+}
+
+priv fn linear_raw(
+    data: [u8], first: u64, stride: u64, layout: Layout, tones: [Tone], mix: Option<Matrix>,
+    y: u64, x: u64, background: Option<f32>, mut r: [f32], mut g: [f32], mut b: [f32],
+) {
+    let at = first + y * stride + x * layout.pixel_bytes()
+    let row: [u8] = data[at..at + r.len() * layout.pixel_bytes() + 16]
+    let ground = splat(background ?? 0.0)
+    let uniform_srgb = tones.len() == 1 && tones[0] is .Srgb
+    if uniform_srgb && background is .None && layout is .Rgb8 | .Rgba8 | .Gray8 | .Rgb16 {
+        match layout {
+            .Rgb8 => unpack_rgb8_srgb(row, mut r, mut g, mut b)
+            .Rgba8 => unpack_rgba8_srgb(row, mut r, mut g, mut b)
+            .Gray8 => unpack_gray8_srgb(row, mut r, mut g, mut b)
+            _ => unpack_rgb16(row, true, mut r, mut g, mut b)
+        }
+        if mix is .Some(m) { mix_row(m, mut r, mut g, mut b) }
+        return
+    }
+    if background is .None && tones[0] is .SrgbFloat {
+        match layout {
+            .Rgb8 => return unpack_rgb8_srgb_float(row, mut r, mut g, mut b)
+            .Rgba8 => return unpack_rgba8_srgb_float(row, mut r, mut g, mut b)
+            .Gray8 => return unpack_gray8_srgb_float(row, mut r, mut g, mut b)
+            _ => {}
+        }
+    }
+    match layout {
+        .Rgba8 => if background is .None { unpack_rgba8(row, mut r, mut g, mut b) } else { blend_rgba8(row, ground, mut r, mut g, mut b) }
+        .Rgb8 => unpack_rgb8(row, mut r, mut g, mut b)
+        .Gray8 => unpack_with(row, GRAY8, background, mut r, mut g, mut b)
+        .GrayAlpha8 => unpack_with(row, GRAY_ALPHA8, background, mut r, mut g, mut b)
+        .Gray16 => unpack_with(row, GRAY16, background, mut r, mut g, mut b)
+        .GrayAlpha16 => unpack_with(row, GRAY_ALPHA16, background, mut r, mut g, mut b)
+        .Rgb16 => unpack_rgb16(row, false, mut r, mut g, mut b)
+        .Rgba16 => unpack_with(row, RGBA16, background, mut r, mut g, mut b)
+        .Float => for i in 0..r.len() {
+            r[i] = std.f32.from_bits(std.bytes.load_u32_le(row, i * 12))
+            g[i] = std.f32.from_bits(std.bytes.load_u32_le(row, i * 12 + 4))
+            b[i] = std.f32.from_bits(std.bytes.load_u32_le(row, i * 12 + 8))
+        }
+    }
+    if uniform_srgb && layout is .Float {
+        srgb_wide(mut r)
+        srgb_wide(mut g)
+        srgb_wide(mut b)
+    } else {
+        let last = tones.len() - 1
+        tones[0].apply(mut r)
+        tones[std.num.min(1, last)].apply(mut g)
+        tones[std.num.min(2, last)].apply(mut b)
+    }
+    if tones[0] is .Hlg { luminance, .. } { hlg_display(luminance, mut r, mut g, mut b) }
+    if mix is .Some(m) { mix_row(m, mut r, mut g, mut b) }
+}
+
+/// One 8-bit sample as linear light, by the real sRGB curve or by libjxl's.
+@inline(always)
+priv fn linear_u8(like_libjxl: bool, v: u64) -> f32 { if like_libjxl { SRGB_FLOAT_U8[v] } else { SRGB_U8[v] } }
+
+/// Unpacks 8-bit RGB directly into linear sRGB via the 1 KiB L1d table with vector stores.
+@inline(always)
+@overflow(wrap)
+priv fn unpack_rgb8_by(like_libjxl: bool, row: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len() && row.len() >= r.len() * 3
+{
+    let n = r.len() / LANES
+    let src = row[0..n * 24]
+    for i in 0..n {
+        let k = i * 24
+        let at = i * LANES
+        let w0 = std.bytes.load_u64_le(src, k)
+        let w1 = std.bytes.load_u64_le(src, k + 8)
+        let w2 = std.bytes.load_u64_le(src, k + 16)
+        store(std.simd.f32x8.from_array([
+            linear_u8(like_libjxl, w0 & 255), linear_u8(like_libjxl, (w0 >> 24) & 255), linear_u8(like_libjxl, (w0 >> 48) & 255), linear_u8(like_libjxl, (w1 >> 8) & 255),
+            linear_u8(like_libjxl, (w1 >> 32) & 255), linear_u8(like_libjxl, w1 >> 56), linear_u8(like_libjxl, (w2 >> 16) & 255), linear_u8(like_libjxl, (w2 >> 40) & 255),
+        ]), mut r, at)
+        store(std.simd.f32x8.from_array([
+            linear_u8(like_libjxl, (w0 >> 8) & 255), linear_u8(like_libjxl, (w0 >> 32) & 255), linear_u8(like_libjxl, w0 >> 56), linear_u8(like_libjxl, (w1 >> 16) & 255),
+            linear_u8(like_libjxl, (w1 >> 40) & 255), linear_u8(like_libjxl, w2 & 255), linear_u8(like_libjxl, (w2 >> 24) & 255), linear_u8(like_libjxl, (w2 >> 48) & 255),
+        ]), mut g, at)
+        store(std.simd.f32x8.from_array([
+            linear_u8(like_libjxl, (w0 >> 16) & 255), linear_u8(like_libjxl, (w0 >> 40) & 255), linear_u8(like_libjxl, w1 & 255), linear_u8(like_libjxl, (w1 >> 24) & 255),
+            linear_u8(like_libjxl, (w1 >> 48) & 255), linear_u8(like_libjxl, (w2 >> 8) & 255), linear_u8(like_libjxl, (w2 >> 32) & 255), linear_u8(like_libjxl, w2 >> 56),
+        ]), mut b, at)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_rgba8_by(like_libjxl: bool, row: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len() && row.len() >= r.len() * 4
+{
+    let n = r.len()
+    let src = row[0..n * 4]
+    for i in 0..n {
+        let px = std.bytes.load_u32_le(src, i * 4).to_u64()
+        r[i] = linear_u8(like_libjxl, px & 255)
+        g[i] = linear_u8(like_libjxl, (px >> 8) & 255)
+        b[i] = linear_u8(like_libjxl, (px >> 16) & 255)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn unpack_gray8_by(like_libjxl: bool, row: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len() && row.len() >= r.len()
+{
+    let n = r.len()
+    let src = row[0..n]
+    for i in 0..n {
+        let v = linear_u8(like_libjxl, src[i].to_u64())
+        r[i] = v; g[i] = v; b[i] = v
+    }
+}
+
+@inline(never)
+priv fn unpack_rgb8_srgb(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_rgb8_by(false, row, mut r, mut g, mut b) }
+@inline(never)
+priv fn unpack_rgb8_srgb_float(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_rgb8_by(true, row, mut r, mut g, mut b) }
+@inline(never)
+priv fn unpack_rgba8_srgb(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_rgba8_by(false, row, mut r, mut g, mut b) }
+@inline(never)
+priv fn unpack_rgba8_srgb_float(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_rgba8_by(true, row, mut r, mut g, mut b) }
+@inline(never)
+priv fn unpack_gray8_srgb(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_gray8_by(false, row, mut r, mut g, mut b) }
+@inline(never)
+priv fn unpack_gray8_srgb_float(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32]) { unpack_gray8_by(true, row, mut r, mut g, mut b) }
+
+/// Constant-shuffle big-endian 16-bit RGB unpack, optionally fused with sqrt-free sRGB.
+@inline(always)
+@overflow(wrap)
+priv fn unpack_rgb16(row: [u8], to_srgb: bool, mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len() && row.len() >= r.len() * 6
+{
+    let r_near = std.simd.u8x32.from_array([
+        1, 0, 128, 128, 7, 6, 128, 128, 13, 12, 128, 128, 128, 128, 128, 128,
+        1, 0, 128, 128, 7, 6, 128, 128, 13, 12, 128, 128, 128, 128, 128, 128,
+    ])
+    let r_far = std.simd.u8x32.from_array([
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 11, 10, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 11, 10, 128, 128,
+    ])
+    let g_near = std.simd.u8x32.from_array([
+        3, 2, 128, 128, 9, 8, 128, 128, 15, 14, 128, 128, 128, 128, 128, 128,
+        3, 2, 128, 128, 9, 8, 128, 128, 15, 14, 128, 128, 128, 128, 128, 128,
+    ])
+    let g_far = std.simd.u8x32.from_array([
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 13, 12, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 13, 12, 128, 128,
+    ])
+    let b_near = std.simd.u8x32.from_array([
+        5, 4, 128, 128, 11, 10, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        5, 4, 128, 128, 11, 10, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+    ])
+    let b_far = std.simd.u8x32.from_array([
+        128, 128, 128, 128, 128, 128, 128, 128, 9, 8, 128, 128, 15, 14, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128, 9, 8, 128, 128, 15, 14, 128, 128,
+    ])
+    let scale = splat(1.0 / 65535.0)
+    let n = r.len() / LANES
+    let src = row[0..n * 48]
+    for i in 0..n {
+        let c = src[i * 48..i * 48 + 48]
+        let near = image.pack_pair16(std.simd.u8x16.load(c, 0), std.simd.u8x16.load(c, 24))
+        let far = image.pack_pair16(std.simd.u8x16.load(c, 8), std.simd.u8x16.load(c, 32))
+        let vr = lanes_of(std.simd.u8x32.swizzle(near, r_near) | std.simd.u8x32.swizzle(far, r_far)) * scale
+        let vg = lanes_of(std.simd.u8x32.swizzle(near, g_near) | std.simd.u8x32.swizzle(far, g_far)) * scale
+        let vb = lanes_of(std.simd.u8x32.swizzle(near, b_near) | std.simd.u8x32.swizzle(far, b_far)) * scale
+        if to_srgb {
+            vr = srgb(vr)
+            vg = srgb(vg)
+            vb = srgb(vb)
+        }
+        store(vr, mut r, i * LANES)
+        store(vg, mut g, i * LANES)
+        store(vb, mut b, i * LANES)
+    }
+}
+
+@inline(always)
+priv fn unit(v: simd<i32, 8>) -> simd<f32, 8> { std.simd.i32x8.to_f32(v) * splat(0.003_921_569) }
+
+@inline(always)
+priv fn over(v: simd<f32, 8>, alpha: simd<f32, 8>, ground: simd<f32, 8>) -> simd<f32, 8> {
+    fma(v - ground, alpha, ground)
+}
+
+/// Four RGB triples per half, with the shuffle also zero-extending each sample to 32 bits.
+priv fn unpack_rgb8(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    let red = std.simd.u8x32.from_array([
+        0, 128, 128, 128, 3, 128, 128, 128, 6, 128, 128, 128, 9, 128, 128, 128,
+        0, 128, 128, 128, 3, 128, 128, 128, 6, 128, 128, 128, 9, 128, 128, 128,
+    ])
+    let green = red + std.simd.u8x32.splat(1)
+    let blue = red + std.simd.u8x32.splat(2)
+    let scale = splat(1.0 / 255.0)
+    for i in 0..r.len() / LANES {
+        let bytes = two(row[24 * i..24 * i + 28], 0, 12)
+        store(lanes_of(std.simd.u8x32.swizzle(bytes, red)) * scale, mut r, i * LANES)
+        store(lanes_of(std.simd.u8x32.swizzle(bytes, green)) * scale, mut g, i * LANES)
+        store(lanes_of(std.simd.u8x32.swizzle(bytes, blue)) * scale, mut b, i * LANES)
+    }
+}
+
+priv fn unpack_rgba8(row: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires row.len() >= r.len() * 4 && g.len() == r.len() && b.len() == r.len()
+{
+    let low = std.simd.i32x8.splat(255)
+    for i in 0..r.len() / LANES {
+        let v = std.simd.i32x8.load(row, i * 32)
+        store(unit(v & low), mut r, i * LANES)
+        store(unit((v >> std.simd.i32x8.splat(8)) & low), mut g, i * LANES)
+        store(unit((v >> std.simd.i32x8.splat(16)) & low), mut b, i * LANES)
+    }
+}
+
+priv fn blend_rgba8(row: [u8], ground: simd<f32, 8>, mut r: [f32], mut g: [f32], mut b: [f32])
+    requires row.len() >= r.len() * 4 && g.len() == r.len() && b.len() == r.len()
+{
+    let low = std.simd.i32x8.splat(255)
+    for i in 0..r.len() / LANES {
+        let v = std.simd.i32x8.load(row, i * 32)
+        let alpha = unit((v >> std.simd.i32x8.splat(24)) & low)
+        store(over(unit(v & low), alpha, ground), mut r, i * LANES)
+        store(over(unit((v >> std.simd.i32x8.splat(8)) & low), alpha, ground), mut g, i * LANES)
+        store(over(unit((v >> std.simd.i32x8.splat(16)) & low), alpha, ground), mut b, i * LANES)
+    }
+}
+
+/// Where a layout keeps each channel: its byte offset in a pixel, with `alpha` 255 for none.
+@derive(Copy)
+priv struct Spots { step: u64, wide: bool, r: u64, g: u64, b: u64, alpha: u64 }
+
+priv const GRAY8: Spots = Spots { step: 1, wide: false, r: 0, g: 0, b: 0, alpha: 255 }
+priv const GRAY_ALPHA8: Spots = Spots { step: 2, wide: false, r: 0, g: 0, b: 0, alpha: 1 }
+priv const GRAY16: Spots = Spots { step: 2, wide: true, r: 0, g: 0, b: 0, alpha: 255 }
+priv const GRAY_ALPHA16: Spots = Spots { step: 4, wide: true, r: 0, g: 0, b: 0, alpha: 2 }
+priv const RGBA16: Spots = Spots { step: 8, wide: true, r: 0, g: 2, b: 4, alpha: 6 }
+
+/// Shuffles that gather one channel of four pixels into 32-bit lanes, from the 16 bytes at the
+/// first pixel and the 16 bytes that end with the fourth.
+@derive(Copy)
+priv struct Gather { near: simd<u8, 32>, far: simd<u8, 32> }
+
+priv fn Gather.new(s: Spots, spot: u64) -> Gather {
+    // Index 128 clears a byte.
+    let near = [128u8; 32]
+    let far = [128u8; 32]
+    for i in 0..8 {
+        let at = (i % 4) * s.step + spot
+        let shift = far_shift(s)
+        // Big-endian: the high byte comes first and belongs in lane byte 1.
+        let bytes: u64 = if s.wide { 2 } else { 1 }
+        for k in 0..bytes {
+            let lane = i * 4 + (bytes - 1 - k)
+            let from = at + k
+            if from < 16 && at + bytes <= 16 { near[lane] = from.to_u8() } else { far[lane] = (from - shift).to_u8() }
+        }
+    }
+    Gather { near: std.simd.u8x32.from_array(near), far: std.simd.u8x32.from_array(far) }
+}
+
+/// How far after the first pixel the second 16-byte read starts.
+@inline(always)
+priv fn far_shift(s: Spots) -> u64 { if s.step * 4 > 16 { s.step * 4 - 16 } else { 0 } }
+
+@inline(always)
+priv fn Gather.take(g: Gather, near: simd<u8, 32>, far: simd<u8, 32>, wide: bool, scale: simd<f32, 8>) -> simd<f32, 8> {
+    let low = std.simd.u8x32.swizzle(near, g.near)
+    let all = if wide { low | std.simd.u8x32.swizzle(far, g.far) } else { low }
+    lanes_of(all) * scale
+}
+
+/// Reads the 32 bytes as eight little-endian integers.
+@inline(always)
+priv fn lanes_of(v: simd<u8, 32>) -> simd<f32, 8> {
+    std.simd.i32x8.to_f32(std.simd.i32x8.load(std.simd.u8x32.to_array(v), 0))
+}
+
+@inline(always)
+priv fn two(row: [u8], at: u64, gap: u64) -> simd<u8, 32> {
+    image.pack_pair16(std.simd.u8x16.load(row, at), std.simd.u8x16.load(row, at + gap))
+}
+
+@inline(always)
+priv fn unpack_with(row: [u8], s: Spots, background: Option<f32>, mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    let n = r.len() / LANES
+    let scale = splat(if s.wide { 1.0 / 65535.0 } else { 1.0 / 255.0 })
+    let red = Gather.new(s, s.r)
+    let green = Gather.new(s, s.g)
+    let blue = Gather.new(s, s.b)
+    // Without a background the colours stay as they are, like the 8-bit RGBA ones.
+    let has_alpha = s.alpha != 255 && background is .Some(_)
+    let ground = splat(background ?? 0.0)
+    let clear = Gather.new(s, if has_alpha { s.alpha } else { 0 })
+    let split = s.wide && s.step * 4 > 16
+    for i in 0..n {
+        let at = i * LANES * s.step
+        let near = two(row, at, 4 * s.step)
+        let far = if split { two(row, at + far_shift(s), 4 * s.step) } else { near }
+        let vr = red.take(near, far, split, scale)
+        let vg = green.take(near, far, split, scale)
+        let vb = blue.take(near, far, split, scale)
+        if has_alpha {
+            let alpha = clear.take(near, far, split, scale)
+            store(over(vr, alpha, ground), mut r, i * LANES)
+            store(over(vg, alpha, ground), mut g, i * LANES)
+            store(over(vb, alpha, ground), mut b, i * LANES)
+        } else {
+            store(vr, mut r, i * LANES)
+            store(vg, mut g, i * LANES)
+            store(vb, mut b, i * LANES)
+        }
+    }
+}
+
+test "tail slack covers widest layouts at worst-case vector overhang" {
+    assert TAIL.len() == SLACK
+    for layout in [Layout.Rgba16, Layout.Float] {
+        let w: u64 = 9
+        let h: u64 = 9
+        let stride = w * layout.pixel_bytes()
+        let data = Vec.filled(h * stride, 0u8)
+        data.push_bytes(TAIL)
+        let r = [0.0f32; 16]
+        let g = [0.0f32; 16]
+        let b = [0.0f32; 16]
+        linear_raw(data.view_of(), 0, stride, layout, [Tone.Linear], .None, h - 1, 0, .None, mut r, mut g, mut b)
+        assert r[0] == 0.0 && g[8] == 0.0 && b[8] == 0.0
+    }
+}
+
+test "without a background, colours stay as they are under any alpha" {
+    let r = [0.0f32; 8]
+    let g = [0.0f32; 8]
+    let b = [0.0f32; 8]
+    for layout in [Layout.GrayAlpha8, .Rgba8, .GrayAlpha16, .Rgba16] {
+        let pixel = layout.pixel_bytes()
+        let data = Vec.filled(8 * pixel, 255u8)
+        for x in 0..8u64 { for i in 1..=if pixel == 8 || layout is .GrayAlpha16 { 2 } else { 1u64 } { data[x * pixel + pixel - i] = 0 } }
+        data.push_bytes(TAIL)
+        linear_raw(data.view_of(), 0, 8 * pixel, layout, [Tone.Linear], .None, 0, 0, .None, mut r, mut g, mut b)
+        assert r == [1.0f32; 8] && g == [1.0f32; 8] && b == [1.0f32; 8]
+    }
+}

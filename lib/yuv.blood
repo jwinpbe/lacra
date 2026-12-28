@@ -1,0 +1,146 @@
+/// Turning rows of YUV samples into linear RGB.
+namespace lacra
+
+/// A pair of frames, ready to compare.
+priv struct FramePair { shapes: (FrameShape, FrameShape), profiles: (YuvProfile, YuvProfile), a: Frame, b: Frame }
+
+impl Rows for FramePair {
+    fn width(s: FramePair) -> u64 { s.shapes.0.w }
+    fn height(s: FramePair) -> u64 { s.shapes.0.h }
+    fn linear(s: FramePair, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+        if which == 0 {
+            s.a.linear(s.shapes.0, s.profiles.0, y, x, mut r, mut g, mut b)
+        } else {
+            s.b.linear(s.shapes.1, s.profiles.1, y, x, mut r, mut g, mut b)
+        }
+    }
+}
+
+priv fn Frame.linear(f: Frame, shape: FrameShape, p: YuvProfile, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+    let data = f.data.view_of()
+    let size = shape.sample_bytes()
+    let luma = data[f.first + (y * shape.w + x) * size..]
+    if shape.gray {
+        p.luma.unpack(luma, mut r)
+        copy(r, mut g)
+        copy(r, mut b)
+    } else {
+        let at = f.first + shape.luma_bytes() + ((y >> shape.sub_y) * shape.chroma_width() + (x >> shape.sub_x)) * size
+        let u = data[at..]
+        let v = data[at + shape.chroma_bytes()..]
+        if p.differences {
+            if p.tone is .Bt1886 {
+                p.rgb_bt1886(luma, u, v, mut r, mut g, mut b)
+                if p.mix is .Some(m) { mix_row(m, mut r, mut g, mut b) }
+                return
+            }
+            p.rgb(luma, u, v, mut r, mut g, mut b)
+        } else {
+            p.luma.unpack(luma, mut r)
+            p.chroma.unpack(u, mut g)
+            p.chroma.unpack(v, mut b)
+            mix_row(p.to_rgb, mut r, mut g, mut b)
+        }
+    }
+    p.tone.apply(mut r)
+    p.tone.apply(mut g)
+    p.tone.apply(mut b)
+    if p.tone is .Hlg { luminance, .. } { hlg_display(luminance, mut r, mut g, mut b) }
+    if p.mix is .Some(m) { mix_row(m, mut r, mut g, mut b) }
+}
+
+/// Turns little-endian samples of one plane into floats.
+@derive(Copy)
+priv struct Unpacker {
+    /// Both halves shuffle the same 16 bytes, picking up to eight 16-bit samples.
+    picks: simd<u8, 32>,
+    step: u64,
+    gain: f32,
+    bias: f32,
+    low: f32,
+}
+
+/// For samples of `size` bytes, each repeated `1 << shift` times, scaled by `gain` and `bias` and
+/// kept in `low..low + 1`.
+pub fn Unpacker.new(size: u64, shift: u64, gain: f64, bias: f64, low: f32) -> Unpacker {
+    let picks = [128u8; 32]
+    for i in 0..8 {
+        for k in 0..size { picks[i * 4 + k] = ((i >> shift) * size + k).to_u8() }
+    }
+    Unpacker { picks: std.simd.u8x32.from_array(picks), step: (8 >> shift) * size, gain: gain.to_f32(), bias: bias.to_f32(), low }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Unpacker.samples(u: Unpacker, row: [u8], i: u64) -> simd<f32, 8> {
+    let bytes = std.simd.u8x16.load(row, i * u.step)
+    let v = lanes_of(std.simd.u8x32.swizzle(image.pack_pair16(bytes, bytes), u.picks))
+    let scaled = fma(v, splat(u.gain), splat(u.bias))
+    std.simd.f32x8.clamp(scaled, u.low, u.low + 1.0)
+}
+
+@overflow(wrap)
+priv fn Unpacker.unpack(u: Unpacker, row: [u8], mut out: [f32]) {
+    let n = out.len() / LANES
+    if n == 0 { return }
+    let src = row[0..(n - 1) * u.step + 16]
+    for i in 0..n { store(u.samples(src, i), mut out, i * LANES) }
+}
+
+/// With luma and two colour differences the matrix has just four free coefficients.
+@inline(always)
+@overflow(wrap)
+priv fn YuvProfile.rgb_with(p: YuvProfile, luma: [u8], cb: [u8], cr: [u8], bt1886: bool, mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    let n = r.len() / LANES
+    if n == 0 { return }
+    let ys = luma[0..(n - 1) * p.luma.step + 16]
+    let us = cb[0..(n - 1) * p.chroma.step + 16]
+    let vs = cr[0..(n - 1) * p.chroma.step + 16]
+    let m = p.to_rgb.m
+    let rv = splat(m[2].to_f32())
+    let gu = splat(m[4].to_f32())
+    let gv = splat(m[5].to_f32())
+    let bu = splat(m[7].to_f32())
+    for i in 0..n {
+        let y = p.luma.samples(ys, i)
+        let u = p.chroma.samples(us, i)
+        let v = p.chroma.samples(vs, i)
+        let vr = fma(rv, v, y)
+        let vg = fma(gu, u, fma(gv, v, y))
+        let vb = fma(bu, u, y)
+        if bt1886 {
+            vr = pow24(vr)
+            vg = pow24(vg)
+            vb = pow24(vb)
+        }
+        store(vr, mut r, i * LANES)
+        store(vg, mut g, i * LANES)
+        store(vb, mut b, i * LANES)
+    }
+}
+
+@inline(never)
+priv fn YuvProfile.rgb(p: YuvProfile, luma: [u8], cb: [u8], cr: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    p.rgb_with(luma, cb, cr, false, mut r, mut g, mut b)
+}
+
+@inline(never)
+priv fn YuvProfile.rgb_bt1886(p: YuvProfile, luma: [u8], cb: [u8], cr: [u8], mut r: [f32], mut g: [f32], mut b: [f32])
+    requires g.len() == r.len() && b.len() == r.len()
+{
+    p.rgb_with(luma, cb, cr, true, mut r, mut g, mut b)
+}
+
+test "narrow samples repeat and scale" {
+    let row = [0u8; 48]
+    for i in 0..48 { row[i] = i.to_u8() }
+    let out = [0.0f32; 16]
+    Unpacker.new(1, 1, 0.01, 0.0, 0.0).unpack(row, mut out)
+    for i in 0..16 { assert std.f32.abs(out[i] - (i / 2).to_f32() * 0.01) < 1.0e-6 }
+    Unpacker.new(2, 0, 0.0001, 0.0, 0.0).unpack(row, mut out)
+    assert std.f32.abs(out[7] - 3854.0 * 0.0001) < 1.0e-6
+}

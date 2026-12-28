@@ -1,0 +1,122 @@
+namespace lacra
+
+test "adler32_combine and crc32_combine match direct hashes across split sizes" {
+    let data: Vec<u8> = [((i * 131 + (i >> 3) * 17 + 7) & 255).to_u8() for i in 0..70_000u64]
+    let full_a = std.compress.deflate.adler32(data)
+    let full_c = std.hash.crc32(data)
+    for cut in [0u64, 1, 7, 31, 32, 257, 4096, 65_520, 65_521, 65_522, 69_999, 70_000] {
+        let a1 = std.compress.deflate.adler32(data[0..cut])
+        let a2 = std.compress.deflate.adler32(data[cut..data.len()])
+        assert adler32_combine(a1, a2, data.len() - cut) == full_a
+        let c1 = std.hash.crc32(data[0..cut])
+        let c2 = std.hash.crc32(data[cut..data.len()])
+        assert crc32_combine(c1, c2, data.len() - cut) == full_c
+    }
+}
+
+test "png_encode stays within 105% of image.png_encode on textured gray-backdrop maps" {
+    provide { std.tasks.PoolTasks } {
+        let w: u32 = 512u32
+        let h: u32 = 384u32
+        let pixels = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 255u8)
+        let s: u64 = 0x9e37_79b9_7f4a_7c15u64
+        for y in 0..h.to_u64() {
+            for x in 0..w.to_u64() {
+                s = s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+                let g = (((x / 3 + y / 2) & 63) + ((s >> 59) & 15)).to_u8()
+                let at = (y * w.to_u64() + x) * 4u64
+                pixels[at] = g; pixels[at + 1] = g; pixels[at + 2] = g
+            }
+        }
+        let img = image.Image { w, h, pixels }
+        let fast_png = png_encode(img)?
+        let old_png = image.png_encode(img)?
+        assert fast_png.len() * 100u64 <= old_png.len() * 105u64
+        let dec = image.decode(fast_png, image.Caps.default())?
+        assert dec.pixels == img.pixels
+    }
+}
+
+test "deflate_sync_patch stitches arbitrary raw deflate streams across all bit alignments" {
+    for n in 1..40u64 {
+        let a: Vec<u8> = [((i * 37 + n * 13) & 255).to_u8() for i in 0..n * 73u64]
+        let b: Vec<u8> = [(((i / 4) * 19 + n) & 255).to_u8() for i in 0..n * 41u64]
+        let za = std.compress.deflate.deflate_level(a.view_of(), 5u8)
+        let zb = std.compress.deflate.deflate_level(b.view_of(), 5u8)
+        deflate_sync_patch(mut za)
+        let joined: Vec<u8> = Vec.with_capacity(za.len() + zb.len())
+        joined.push_bytes(za.view_of())
+        joined.push_bytes(zb.view_of())
+        let dec = std.compress.deflate.inflate_raw(joined.view_of(), a.len() + b.len() + 64u64)?
+        assert dec.len() == a.len() + b.len()
+        assert dec.view_of()[0..a.len()].eq(a.view_of())
+        assert dec.view_of()[a.len()..dec.len()].eq(b.view_of())
+    }
+    // Also exercise multi-block streams with >9-bit Huffman codes (10..15 bits).
+    let big: Vec<u8> = Vec.filled(100_000u64, 0u8)
+    for i in 0..100_000u64 {
+        let v = (((i * 7) ^ (i >> 3) * 13) & 15).to_i64() - 8
+        big[i] = if (i % 17) == 0 { ((i * 29) & 255).to_u8() } else { (v & 255).to_u8() }
+    }
+    let z1 = std.compress.deflate.deflate_level(big.view_of(), 5u8)
+    let z2 = std.compress.deflate.deflate_level(big.view_of()[0..4096], 5u8)
+    deflate_sync_patch(mut z1)
+    let joined: Vec<u8> = Vec.with_capacity(z1.len() + z2.len())
+    joined.push_bytes(z1.view_of())
+    joined.push_bytes(z2.view_of())
+    let dec = std.compress.deflate.inflate_raw(joined.view_of(), 110_000u64)?
+    assert dec.len() == 104_096u64
+    assert dec.view_of()[0..100_000].eq(big.view_of())
+    assert dec.view_of()[100_000..104_096].eq(big.view_of()[0..4096])
+}
+
+test "png_encode roundtrips identically to image.png_encode across shapes, alpha, and content" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(u32, u32, u8)> = [
+            (1, 1, 0), (3, 5, 0), (17, 19, 1), (96, 64, 2),
+            (200, 150, 0), (257, 131, 1), (320, 240, 2), (321, 200, 3),
+        ]
+        for (w, h, kind) in cases {
+            let n = w.to_u64() * h.to_u64() * 4u64
+            let pixels = Vec.filled(n, 255u8)
+            for y in 0..h.to_u64() {
+                for x in 0..w.to_u64() {
+                    let at = (y * w.to_u64() + x) * 4u64
+                    if kind == 0u8 {
+                        // Smooth dark gradient + sparse bright spot (heat-map-like)
+                        let g = ((x / 4 + y / 3) & 63).to_u8()
+                        pixels[at] = g; pixels[at + 1] = g; pixels[at + 2] = g
+                        if x > 40 && x < 70 && y > 30 && y < 60 { pixels[at] = 220u8; pixels[at + 1] = 40u8 }
+                    } else if kind == 1u8 {
+                        // Transparent RGBA
+                        pixels[at] = ((x * 7 + y * 3) & 255).to_u8()
+                        pixels[at + 1] = ((x * 3 ^ y * 11) & 255).to_u8()
+                        pixels[at + 2] = ((x + y * 5) & 255).to_u8()
+                        pixels[at + 3] = if (x + y) % 5 == 0 { 128u8 } else { 255u8 }
+                    } else if kind == 2u8 {
+                        // UI / tiled repeating pattern (triggers LZ77)
+                        let v = if ((x / 8) + (y / 8)) % 2 == 0 { 240u8 } else { 20u8 }
+                        pixels[at] = v; pixels[at + 1] = (v ^ 15u8); pixels[at + 2] = 90u8
+                    } else {
+                        // High-entropy noise (stored fallback or pure literal)
+                        let h = ((x * 2654435761u64) ^ (y * 2246822519u64)) >> 12u64
+                        pixels[at] = (h & 255u64).to_u8()
+                        pixels[at + 1] = ((h >> 8u64) & 255u64).to_u8()
+                        pixels[at + 2] = ((h >> 16u64) & 255u64).to_u8()
+                    }
+                }
+            }
+            let img = image.Image { w, h, pixels }
+            let fast_png = png_encode(img)?
+            let old_png = image.png_encode(img)?
+            let dec_fast = image.decode(fast_png, image.Caps.default())?
+            let dec_old = image.decode(old_png, image.Caps.default())?
+            assert dec_fast.w == w && dec_fast.h == h
+            assert dec_fast.pixels == img.pixels
+            assert dec_fast.pixels == dec_old.pixels
+            // Also verify Lacra's own streaming PNG reader accepts it!
+            let (raster, _) = read_png(move fast_png)?
+            assert raster.w == w.to_u64() && raster.h == h.to_u64()
+        }
+    }
+}

@@ -1,0 +1,71 @@
+namespace lacra
+
+test "one try at the fitted quality gives the fitted file, and its score is the pair's" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 96
+        let h: u64 = 64
+        let rgba: Vec<u8> = [(if i % 4 == 3 { 255 } else { (i / 4 % w * 2 + i / (w * 4) * 3 + i % 7 * 5) & 255 }).to_u8() for i in 0..w * h * 4]
+        let fit = fit_pixels(rgba, w, h, 70.0)?
+        let attempt = Original.new(rgba, w, h)?.attempt(fit.quality, fit.subsampled, mut MetricWorkspace.new())?
+        assert attempt.jpeg == fit.jpeg
+        assert attempt.score == .Some(fit.score)
+        assert fit.score >= 70.0
+        let read = image.decode(fit.jpeg, image.Caps {})?
+        assert std.f64.abs(score_pixels(rgba, read.pixels, w, h, .Rgba8)? - fit.score) < 0.01
+    }
+}
+
+test "see-through pixels count as white, and a target out of reach reports the best score" {
+    provide { std.tasks.PoolTasks } {
+        let white = Vec.filled(16 * 16 * 4, 255u8)
+        let clear: Vec<u8> = [(if i % 4 == 3 { 0 } else { i * 37 & 255 }).to_u8() for i in 0..1024u64]
+        assert fit_pixels(clear, 16, 16, 90.0)?.jpeg == fit_pixels(white, 16, 16, 90.0)?.jpeg
+        let best = try { fit_pixels(white, 16, 16, 101.0)?.score } catch {
+            Short { score } => score
+            _ => ?
+        }
+        assert best == 100.0
+    }
+}
+
+test "jpeg_orientation handles 0xFF fill bytes and rejects invalid TIFF headers" {
+    let ok = oriented(b"\xff\xd8\xff\xd9", 6)
+    assert jpeg_orientation(ok.view_of()) == .Some(6u8)
+    let filled: Vec<u8> = [0xffu8, 0xd8u8, 0xffu8]
+    filled.push_bytes(ok.view_of()[2..])
+    assert jpeg_orientation(filled.view_of()) == .Some(6u8)
+    let bad = ok.clone()
+    bad[12] = 'X'
+    assert jpeg_orientation(bad.view_of()) is .None
+}
+
+test "fit returns the smallest passing JPEG in either layout" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 24
+        let h: u64 = 24
+        let rgba: Vec<u8> = [(if i % 4 == 3 { 255 } else { (i / 4 % w * 7 + i / (w * 4) * 5 + i % 5 * 19) & 255 }).to_u8() for i in 0..w * h * 4]
+        let fit = fit_pixels(rgba, w, h, 70.0)?
+        let original = Original.new(rgba, w, h)?
+        for subsampled in [true, false] {
+            for q in 1..=100u32 {
+                let attempt = original.attempt(q, subsampled, mut MetricWorkspace.new())?
+                if (attempt.score ?? -1.0) >= 70.0 { assert attempt.jpeg.len() >= fit.jpeg.len() }
+            }
+        }
+    }
+}
+
+test "the number of threads doesn't change the file" {
+    provide { std.tasks.PoolTasks } {
+        let w: u64 = 128
+        // A flat rectangle on a flat ground, where size and score jump about from quality to quality.
+        let rgba: Vec<u8> = [{
+            let inside = i / 4 % w >= 32 && i / 4 % w <= 64 && i / 4 / w >= 32 && i / 4 / w <= 64
+            if i % 4 == 3 { 255u8 } else if inside { [200u8, 40, 90][i % 4] } else { [30u8, 160, 220][i % 4] }
+        } for i in 0..w * w * 4]
+        let original = Original.new(rgba, w, w)?
+        let files: Vec<Vec<u8>> = []
+        for threads in [1u64, 2, 4, 8] { files.push(search_on(original, 80.0, threads)?.jpeg.clone()) }
+        for file in files { assert file == files[0] }
+    }
+}

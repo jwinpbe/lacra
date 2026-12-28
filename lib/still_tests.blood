@@ -1,0 +1,50 @@
+namespace lacra
+
+test "pixel buffers must match their size and layout" {
+    provide { std.tasks.PoolTasks } {
+        let white = Vec.filled(8 * 9 * 3, 255u8)
+        assert score_pixels(white, white, 8, 9, .Rgb8)? == 100.0
+        assert (try score_pixels(white, white, 9, 9, .Rgb8)) is .Err(.Size)
+        assert (try score_pixels(white, white[1..], 8, 9, .Rgb8)) is .Err(.Size)
+        assert (try score_pixels(white, white, 8, 0, .Rgb8)) is .Err(.TooSmall)
+        assert (try score_pixels(white, white, std.u64.MAX, std.u64.MAX, .Rgb8)) is .Err(.Size)
+    }
+}
+
+test "non-finite float pixels are rejected" {
+    provide { std.tasks.PoolTasks } {
+        let good = Vec.filled(8 * 8 * 12, 0u8)
+        for bits in [std.f32.NAN.to_bits(), std.f32.INFINITY.to_bits(), (-std.f32.INFINITY).to_bits()] {
+            let bad = good.clone()
+            std.bytes.store_u32_le_slice(mut bad, 0, bits)
+            assert (try score_pixels(bad, good, 8, 8, .Float)) is .Err(.NotFinite)
+            assert (try score_pixels(good, bad, 8, 8, .Float)) is .Err(.NotFinite)
+            assert (try heat_pixels(bad, good, 8, 8, .Float)) is .Err(.NotFinite)
+            assert (try butter_pixels(bad, good, 8, 8, .Float)) is .Err(.NotFinite)
+        }
+        let big = Vec.filled(8 * 8 * 12, 0u8)
+        for i in 0..8 * 8 * 3u64 { std.bytes.store_u32_le_slice(mut big, i * 4, 1.0e20f32.to_bits()) }
+        assert score_pixels(big, big, 8, 8, .Float)? == 100.0
+    }
+}
+
+test "a prepared original scores like the pair, across block edges and odd sizes" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h, layout) in [(701u64, 75u64, Layout.Rgb8), (64, 64, .Rgb8), (9, 23, .Rgb8), (333, 40, .Rgba8)] {
+            let reference = Reference.new(pattern(w, h, layout, 0))?
+            let ws = MetricWorkspace.new()
+            for seed in [3u64, 11] {
+                let kept = Reference.score(reference, pattern(w, h, layout, seed), mut ws)?
+                let paired = compare(Duo { a: pattern(w, h, layout, 0), b: pattern(w, h, layout, seed), background: .None }, 1)
+                assert kept == paired
+            }
+        }
+    }
+}
+
+priv fn pattern(w: u64, h: u64, layout: Layout, seed: u64) -> Picture {
+    let step = layout.pixel_bytes()
+    let data = [(((i * 31 + i / (w * step) * 17 + i % 7 * seed) & 255) | (if i % step == 3 { 255 } else { 0 })).to_u8() for i in 0..w * h * step]
+    data.push_bytes(TAIL)
+    Picture { w, h, layout, data, first: 0, stride: w * step, profile: Profile.uniform(.Srgb) }
+}

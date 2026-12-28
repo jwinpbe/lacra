@@ -1,0 +1,966 @@
+/// The metric itself, streamed in blocks.
+///
+/// The image is cut into blocks, and a worker walks the rows of one block once. Each row is converted
+/// to XYB, blurred across, and pushed into a ten-row window; as soon as the window is full, the
+/// vertical blur and the error maps for its two middle rows come straight out of registers. Every
+/// second row also yields a row of the next scale, which goes through the same steps on the spot. Only the
+/// rows two scales down are stored, a sixteenth of the pixels, so the working set stays inside L2.
+namespace lacra
+
+/// Where a scale gets its linear RGB rows from. `which` is 0 for the original, 1 for the
+/// distorted image.
+priv trait Rows {
+    fn width(s: Self) -> u64
+    fn height(s: Self) -> u64
+    /// Writes row `y` from column `x` on as planar linear RGB. `x` is a multiple of eight, and the
+    /// slices hold whole vectors and may run past the row; anything there is overwritten later.
+    fn linear(s: Self, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32])
+}
+
+/// One planar row of linear RGB.
+pub struct Planes { priv r: Vec<f32>, priv g: Vec<f32>, priv b: Vec<f32> }
+
+pub fn Planes.new(n: u64) -> Planes {
+    Planes { r: Vec.filled(n, 0.0), g: Vec.filled(n, 0.0), b: Vec.filled(n, 0.0) }
+}
+
+pub fn Planes.reset(mut p: Planes, n: u64) {
+    if p.r.len() < n {
+        p.r = Vec.filled(n, 0.0)
+        p.g = Vec.filled(n, 0.0)
+        p.b = Vec.filled(n, 0.0)
+    }
+}
+
+/// The same row of both images.
+priv struct Pair { a: Planes, b: Planes }
+
+priv fn Pair.new(n: u64) -> Pair { Pair { a: Planes.new(n), b: Planes.new(n) } }
+
+priv fn Pair.reset(mut p: Pair, n: u64) {
+    p.a.reset(n)
+    p.b.reset(n)
+}
+
+/// The two images' values and blurred moments for one channel, ten rows deep.
+priv struct Channel {
+    need: Need,
+    /// The pixels themselves, padded by one vector on each side for the horizontal pass.
+    a: Window<simd<f32, 8>>,
+    b: Window<simd<f32, 8>>,
+    /// Each group of eight pixels holds both means and, for SSIM, the product and squared
+    /// difference. Interleaving them gives the vertical filters the same ten row pointers.
+    blurred: Window<simd<f32, 8>>,
+    norms: Norms,
+}
+
+priv fn Channel.new(need: Need, n: u64) -> Channel {
+    let zero = splat(0.0)
+    let c = Channel { need, a: Window.new(0, zero), b: Window.new(0, zero), blurred: Window.new(0, zero), norms: NO_ERROR }
+    c.reset(need, n)
+    c
+}
+
+priv fn Channel.reset(mut c: Channel, need: Need, n: u64) {
+    let zero = splat(0.0)
+    let lanes = if need.ssim || need.edge { n / LANES } else { 0 }
+    c.need = need
+    c.a.reset(n / LANES + 2, zero)
+    c.b.reset(n / LANES + 2, zero)
+    c.blurred.reset(lanes * if need.ssim { 4 } else { 2 }, zero)
+    c.norms = NO_ERROR
+}
+
+/// A rectangle of pixels at one scale. Its corner is a multiple of four in both directions.
+@derive(Copy)
+priv struct Area { x: u64, y: u64, w: u64, h: u64 }
+
+/// What one block comes to: its errors at two neighbouring scales, and its pixels at a quarter of
+/// the size.
+priv struct Block {
+    fine: [Norms; 3],
+    coarse: [Norms; 3],
+    /// Six planes per row, `r g b` of each image, `stride` floats apart.
+    quarter: Vec<f32>,
+    stride: u64,
+}
+
+pub fn Block.empty() -> Block {
+    Block { fine: [NO_ERROR; 3], coarse: [NO_ERROR; 3], quarter: [], stride: 0 }
+}
+
+/// How one scale is cut into blocks, row by row.
+@derive(Copy)
+pub struct Grid { priv w: u64, priv h: u64, priv columns: u64, priv step_x: u64, priv step_y: u64 }
+
+/// The scale two below a finished grid.
+priv struct Quarter { grid: Grid, w: u64, h: u64, blocks: Vec<Block> }
+
+priv fn Quarter.empty() -> Quarter {
+    Quarter { grid: Grid { w: 0, h: 0, columns: 0, step_x: 0, step_y: 0 }, w: 0, h: 0, blocks: [] }
+}
+
+impl Rows for Quarter {
+    @inline
+    fn width(s: Quarter) -> u64 { s.w }
+    @inline
+    fn height(s: Quarter) -> u64 { s.h }
+    fn linear(s: Quarter, which: u64, y: u64, x: u64, mut r: [f32], mut g: [f32], mut b: [f32]) {
+        let step_x = s.grid.step_x / 4
+        let step_y = s.grid.step_y / 4
+        let row = y / step_y * s.grid.columns
+        let done: u64 = 0
+        while done < r.len() && x + done < s.w {
+            let column = std.num.min((x + done) / step_x, s.grid.columns - 1)
+            let block = s.blocks[row + column]
+            let from = x + done - column * step_x
+            let n = std.num.min(r.len() - done, block.stride - from)
+            let at = ((y % step_y) * 6 + which * 3) * block.stride + from
+            copy(block.quarter[at..at + n], mut r[done..done + n])
+            copy(block.quarter[at + block.stride..at + block.stride + n], mut g[done..done + n])
+            copy(block.quarter[at + 2 * block.stride..at + 2 * block.stride + n], mut b[done..done + n])
+            done += n
+        }
+    }
+}
+
+@inline
+priv fn copy(from: [f32], mut to: [f32]) { let _ = to.copy_from(from) }
+
+/// Averages two rows into one of half the width. An odd last column repeats, like the last row.
+@overflow(wrap)
+priv fn halve(above: [f32], below: [f32], mut out: [f32]) {
+    let n = out.len()
+    let top = above[0..2 * n]
+    let low = below[0..2 * n]
+    for x in 0..n {
+        out[x] = ((top[2 * x] + top[2 * x + 1]) + (low[2 * x] + low[2 * x + 1])) * 0.25
+    }
+}
+
+/// Running sums of the three error maps and their fourth powers.
+@derive(Copy)
+priv struct Tally {
+    d: simd<f32, 8>, d4: simd<f32, 8>,
+    ringing: simd<f32, 8>, ringing4: simd<f32, 8>,
+    blurring: simd<f32, 8>, blurring4: simd<f32, 8>,
+}
+
+@inline(always)
+priv fn fourth(sum: simd<f32, 8>, v: simd<f32, 8>) -> simd<f32, 8> {
+    let square = v * v
+    fma(square, square, sum)
+}
+
+@inline(always)
+priv fn Tally.zero() -> Tally {
+    let zero = splat(0.0)
+    Tally { d: zero, d4: zero, ringing: zero, ringing4: zero, blurring: zero, blurring4: zero }
+}
+
+@inline(always)
+priv fn Tally.add_to(t: Tally, only_d4_b4: bool, only_ring: bool, mut norms: Norms) {
+    if only_d4_b4 {
+        norms.sums[3] += std.simd.f32x8.reduce_add(t.d4).to_f64()
+        norms.sums[5] += std.simd.f32x8.reduce_add(t.blurring4).to_f64()
+    } else if only_ring {
+        norms.sums[1] += std.simd.f32x8.reduce_add(t.ringing).to_f64()
+        norms.sums[4] += std.simd.f32x8.reduce_add(t.ringing4).to_f64()
+    } else {
+        let sums = [t.d, t.ringing, t.blurring, t.d4, t.ringing4, t.blurring4]
+        for i in 0..6 { norms.sums[i] += std.simd.f32x8.reduce_add(sums[i]).to_f64() }
+    }
+}
+
+@inline(always)
+priv fn ssim_error(ma: simd<f32, 8>, mb: simd<f32, 8>, cov: simd<f32, 8>, gap: simd<f32, 8>) -> simd<f32, 8> {
+    // With E = var(a - b), N = 2 cov(a, b) + C2 and m = mean gap squared, the reference's
+    // 1 - (1 - m) N / (var a + var b + C2) is (E + m N) / (N + E).
+    let shift = ma - mb
+    let m = shift * shift
+    let n = fma(splat(2.0), cov - ma * mb, splat(0.0009))
+    let e = gap - m
+    at_least_zero(fma(m, n, e) / (n + e))
+}
+
+@inline(always)
+priv fn edge_change(a: simd<f32, 8>, b: simd<f32, 8>, ma: simd<f32, 8>, mb: simd<f32, 8>) -> simd<f32, 8> {
+    let ea = std.simd.f32x8.abs(a - ma)
+    let eb = std.simd.f32x8.abs(b - mb)
+    (eb - ea) / (splat(1.0) + ea)
+}
+
+/// The rows one output row reads.
+@derive(Copy)
+priv struct Reach { a: [simd<f32, 8>], b: [simd<f32, 8>], blurred: Taps }
+
+/// Adds the errors of vector `i`, keeping only the lanes in `keep` when it is the row's `tail`.
+@inline(always)
+priv fn tally(t: Tally, r: Reach, i: u64, ssim: bool, edge: bool, tail: bool, keep: simd<bool, 8>) -> Tally {
+    let zero = splat(0.0)
+    let at = i * if ssim { 4 } else { 2 }
+    let ma = down(r.blurred, at)
+    let mb = down(r.blurred, at + 1)
+    let out = t
+    if ssim {
+        let d = ssim_error(ma, mb, down(r.blurred, at + 2), down(r.blurred, at + 3))
+        let d = if tail { std.simd.f32x8.select(keep, d, zero) } else { d }
+        out.d = out.d + d
+        out.d4 = fourth(out.d4, d)
+    }
+    if edge {
+        let change = edge_change(r.a[i], r.b[i], ma, mb)
+        let change = if tail { std.simd.f32x8.select(keep, change, zero) } else { change }
+        let ringing = at_least_zero(change)
+        let blurring = ringing - change
+        out.ringing = out.ringing + ringing
+        out.ringing4 = fourth(out.ringing4, ringing)
+        out.blurring = out.blurring + blurring
+        out.blurring4 = fourth(out.blurring4, blurring)
+    }
+    out
+}
+
+/// Error sums over one row of `w` pixels.
+@inline(always)
+priv fn errors_with(r: Reach, w: u64, ssim: bool, edge: bool, mut norms: Norms) {
+    if w == 0 { return }
+    let t = Tally.zero()
+    let n = (w + LANES - 1) / LANES
+    let r = Reach {
+        a: r.a[1..1 + n], b: r.b[1..1 + n],
+        blurred: r.blurred.cut(n * if ssim { 4 } else { 2 }),
+    }
+    let all = first_lanes(LANES)
+    for i in 0..n - 1 { t = tally(t, r, i, ssim, edge, false, all) }
+    t = tally(t, r, n - 1, ssim, edge, true, first_lanes(w - (n - 1) * LANES))
+    t.add_to(false, false, mut norms)
+}
+
+@inline(never)
+priv fn errors_both(r: Reach, w: u64, mut norms: Norms) { errors_with(r, w, true, true, mut norms) }
+@inline(never)
+priv fn errors_edge(r: Reach, w: u64, mut norms: Norms) { errors_with(r, w, false, true, mut norms) }
+@inline(never)
+priv fn errors_ssim(r: Reach, w: u64, mut norms: Norms) { errors_with(r, w, true, false, mut norms) }
+
+/// Two adjacent rows and their shared ten-row blurred window.
+@derive(Copy)
+priv struct Reach2 { a0: [simd<f32, 8>], b0: [simd<f32, 8>], a1: [simd<f32, 8>], b1: [simd<f32, 8>], blurred: Taps10 }
+
+@inline(always)
+priv fn add_edge_pair(
+    t: Tally,
+    ea0: simd<f32, 8>, eb0: simd<f32, 8>,
+    ea1: simd<f32, 8>, eb1: simd<f32, 8>,
+    tail: bool, keep: simd<bool, 8>,
+) -> Tally {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let ch0 = (eb0 - ea0) / (one + ea0)
+    let ch1 = (eb1 - ea1) / (one + ea1)
+    if tail {
+        ch0 = std.simd.f32x8.select(keep, ch0, zero)
+        ch1 = std.simd.f32x8.select(keep, ch1, zero)
+    }
+    let rg0 = at_least_zero(ch0)
+    let bl0 = rg0 - ch0
+    let rg1 = at_least_zero(ch1)
+    let bl1 = rg1 - ch1
+    let out = t
+    out.ringing = (out.ringing + rg0) + rg1
+    out.ringing4 = fourth(fourth(out.ringing4, rg0), rg1)
+    out.blurring = (out.blurring + bl0) + bl1
+    out.blurring4 = fourth(fourth(out.blurring4, bl0), bl1)
+    out
+}
+
+/// Adds the errors of two adjacent rows at vector `i`, keeping only the lanes in `keep` on the tail.
+@inline(always)
+priv fn tally_pair(
+    t: Tally, r: Reach2, i: u64,
+    ssim: bool, edge: bool, only_d4_b4: bool, only_ring: bool,
+    tail: bool, keep: simd<bool, 8>,
+) -> Tally {
+    let zero = splat(0.0)
+    let one = splat(1.0)
+    let at = i * if ssim { 4 } else { 2 }
+    let out = t
+    if !ssim {
+        let (ma0, ma1) = down_pair(r.blurred, at)
+        let ea0 = std.simd.f32x8.abs(r.a0[i] - ma0)
+        let ea1 = std.simd.f32x8.abs(r.a1[i] - ma1)
+        let (mb0, mb1) = down_pair(r.blurred, at + 1)
+        let eb0 = std.simd.f32x8.abs(r.b0[i] - mb0)
+        let eb1 = std.simd.f32x8.abs(r.b1[i] - mb1)
+        if only_ring {
+            let rg0 = at_least_zero((eb0 - ea0) / (one + ea0))
+            let rg1 = at_least_zero((eb1 - ea1) / (one + ea1))
+            if tail {
+                rg0 = std.simd.f32x8.select(keep, rg0, zero)
+                rg1 = std.simd.f32x8.select(keep, rg1, zero)
+            }
+            out.ringing = (out.ringing + rg0) + rg1
+            out.ringing4 = fourth(fourth(out.ringing4, rg0), rg1)
+            return out
+        }
+        return add_edge_pair(out, ea0, eb0, ea1, eb1, tail, keep)
+    }
+    let (ma0, ma1) = down_pair(r.blurred, at)
+    let (mb0, mb1) = down_pair(r.blurred, at + 1)
+    if edge {
+        let ea0 = std.simd.f32x8.abs(r.a0[i] - ma0)
+        let eb0 = std.simd.f32x8.abs(r.b0[i] - mb0)
+        let ea1 = std.simd.f32x8.abs(r.a1[i] - ma1)
+        let eb1 = std.simd.f32x8.abs(r.b1[i] - mb1)
+        if only_d4_b4 {
+            let bl0 = at_least_zero((ea0 - eb0) / (one + ea0))
+            let bl1 = at_least_zero((ea1 - eb1) / (one + ea1))
+            if tail {
+                bl0 = std.simd.f32x8.select(keep, bl0, zero)
+                bl1 = std.simd.f32x8.select(keep, bl1, zero)
+            }
+            out.blurring4 = fourth(fourth(out.blurring4, bl0), bl1)
+        } else {
+            out = add_edge_pair(out, ea0, eb0, ea1, eb1, tail, keep)
+        }
+    }
+    let (c0, c1) = down_pair(r.blurred, at + 2)
+    let (g0, g1) = down_pair(r.blurred, at + 3)
+    let d0 = ssim_error(ma0, mb0, c0, g0)
+    let d1 = ssim_error(ma1, mb1, c1, g1)
+    if tail {
+        d0 = std.simd.f32x8.select(keep, d0, zero)
+        d1 = std.simd.f32x8.select(keep, d1, zero)
+    }
+    if !only_d4_b4 { out.d = (out.d + d0) + d1 }
+    out.d4 = fourth(fourth(out.d4, d0), d1)
+    out
+}
+
+@inline(always)
+priv fn errors_pair_with(r: Reach2, w: u64, ssim: bool, edge: bool, only_d4_b4: bool, only_ring: bool, mut norms: Norms) {
+    if w == 0 { return }
+    let t = Tally.zero()
+    let n = (w + LANES - 1) / LANES
+    let r = Reach2 {
+        a0: r.a0[1..1 + n], b0: r.b0[1..1 + n],
+        a1: r.a1[1..1 + n], b1: r.b1[1..1 + n],
+        blurred: r.blurred.cut(n * if ssim { 4 } else { 2 }),
+    }
+    let all = first_lanes(LANES)
+    for i in 0..n - 1 { t = tally_pair(t, r, i, ssim, edge, only_d4_b4, only_ring, false, all) }
+    t = tally_pair(t, r, n - 1, ssim, edge, only_d4_b4, only_ring, true, first_lanes(w - (n - 1) * LANES))
+    t.add_to(only_d4_b4, only_ring, mut norms)
+}
+
+@inline(never)
+priv fn errors_d4_b4_pair(r: Reach2, w: u64, mut norms: Norms) { errors_pair_with(r, w, true, true, true, false, mut norms) }
+@inline(never)
+priv fn errors_ring_pair(r: Reach2, w: u64, mut norms: Norms) { errors_pair_with(r, w, false, true, false, true, mut norms) }
+@inline(never)
+priv fn errors_both_pair(r: Reach2, w: u64, mut norms: Norms) { errors_pair_with(r, w, true, true, false, false, mut norms) }
+@inline(never)
+priv fn errors_edge_pair(r: Reach2, w: u64, mut norms: Norms) { errors_pair_with(r, w, false, true, false, false, mut norms) }
+@inline(never)
+priv fn errors_ssim_pair(r: Reach2, w: u64, mut norms: Norms) { errors_pair_with(r, w, true, false, false, false, mut norms) }
+
+/// Blurs `n` vectors of the row just written at window position `t` across, fusing the SSIM
+/// product and squared-difference moments in registers with no extra passes or memory traffic.
+priv fn Channel.push(mut c: Channel, t: u64, n: u64) {
+    if (!c.need.ssim && !c.need.edge) || n == 0 { return }
+    let a = c.a.row(t)[0..n + 2]
+    let b = c.b.row(t)[0..n + 2]
+    let cur_a = a[1]
+    let cur_b = b[1]
+    let l_a = rot_half(a[0], cur_a)
+    let l_b = rot_half(b[0], cur_b)
+    if c.need.ssim {
+        let row = c.blurred.row_mut_len(t, 4 * n)
+        let cur_p = cur_a * cur_b
+        let l_p = l_a * l_b
+        let cd = cur_a - cur_b
+        let cur_g = cd * cd
+        let ld = l_a - l_b
+        let l_g = ld * ld
+        for i in 0..n {
+            let next_a = a[i + 2]
+            let next_b = b[i + 2]
+            let r_a = rot_half(cur_a, next_a)
+            let r_b = rot_half(cur_b, next_b)
+            let r_p = r_a * r_b
+            let rd = r_a - r_b
+            let r_g = rd * rd
+            row[4 * i] = across_reg(l_a, cur_a, r_a)
+            row[4 * i + 1] = across_reg(l_b, cur_b, r_b)
+            row[4 * i + 2] = across_reg(l_p, cur_p, r_p)
+            row[4 * i + 3] = across_reg(l_g, cur_g, r_g)
+            l_a = r_a
+            cur_a = next_a
+            l_b = r_b
+            cur_b = next_b
+            l_p = r_p
+            cur_p = next_a * next_b
+            l_g = r_g
+            let nd = next_a - next_b
+            cur_g = nd * nd
+        }
+    } else {
+        let row = c.blurred.row_mut_len(t, 2 * n)
+        for i in 0..n {
+            let next_a = a[i + 2]
+            let next_b = b[i + 2]
+            let r_a = rot_half(cur_a, next_a)
+            let r_b = rot_half(cur_b, next_b)
+            row[2 * i] = across_reg(l_a, cur_a, r_a)
+            row[2 * i + 1] = across_reg(l_b, cur_b, r_b)
+            l_a = r_a
+            cur_a = next_a
+            l_b = r_b
+            cur_b = next_b
+        }
+    }
+}
+
+/// Stands in for a row above or below the image, where every pixel is `outside`.
+priv fn Channel.push_blank(mut c: Channel, t: u64, outside: f32) {
+    let mean = splat(outside)
+    if !c.need.ssim { return c.blurred.clear_from(t, 0, mean) }
+    let row = c.blurred.row_mut(t)
+    for i in 0..row.len() / 4 {
+        row[4 * i] = mean
+        row[4 * i + 1] = mean
+        row[4 * i + 2] = mean * mean
+        row[4 * i + 3] = splat(0.0)
+    }
+}
+
+/// Adds the errors of the row at window position `mid`.
+priv fn Channel.measure(mut c: Channel, mid: u64, w: u64) {
+    let r = Reach {
+        a: c.a.row(mid), b: c.b.row(mid),
+        blurred: c.blurred.taps(mid),
+    }
+    match (c.need.ssim, c.need.edge) {
+        (true, true) => errors_both(r, w, mut c.norms),
+        (false, true) => errors_edge(r, w, mut c.norms),
+        (true, false) => errors_ssim(r, w, mut c.norms),
+        (false, false) => {}
+    }
+}
+
+/// Adds the errors of the two adjacent rows `mid` and `mid + 1` together.
+priv fn Channel.measure_pair(mut c: Channel, mid: u64, w: u64) {
+    if !c.need.ssim && !c.need.edge { return }
+    let r = Reach2 {
+        a0: c.a.row(mid), b0: c.b.row(mid),
+        a1: c.a.row(mid + 1), b1: c.b.row(mid + 1),
+        blurred: c.blurred.taps10(mid),
+    }
+    if c.need.only_d4_b4 {
+        errors_d4_b4_pair(r, w, mut c.norms)
+    } else if c.need.only_ring {
+        errors_ring_pair(r, w, mut c.norms)
+    } else {
+        match (c.need.ssim, c.need.edge) {
+            (true, true) => errors_both_pair(r, w, mut c.norms),
+            (false, true) => errors_edge_pair(r, w, mut c.norms),
+            (true, false) => errors_ssim_pair(r, w, mut c.norms),
+            (false, false) => {}
+        }
+    }
+}
+
+/// One scale of a block: the channels' windows, and the last two rows of linear RGB.
+priv struct Stage {
+    x: Channel,
+    y: Channel,
+    b: Channel,
+    above: Pair,
+    here: Pair,
+    /// This scale, and the block's first column in vectors.
+    scale: u64,
+    at: u64,
+    /// Width of the block at this scale, and where its first column is in `above` and `here`.
+    w: u64,
+    lead: u64,
+    /// Floats per row in `above` and `here` that hold real pixels or stand in for them.
+    read: u64,
+    /// The rows to measure.
+    from: u64,
+    to: u64,
+    /// Set when each pixel's share is wanted instead of the sums.
+    ink: Ink,
+}
+
+/// `margin` columns beside the block are read on each side that isn't the image's edge.
+priv fn Stage.empty() -> Stage {
+    let none = Need { ssim: false, edge: false, only_d4_b4: false, only_ring: false }
+    Stage {
+        x: Channel.new(none, 0),
+        y: Channel.new(none, 0),
+        b: Channel.new(none, 0),
+        above: Pair.new(0),
+        here: Pair.new(0),
+        scale: 0, at: 0, w: 0, lead: 0, read: 0, from: 0, to: 0,
+        ink: Ink.none(),
+    }
+}
+
+priv fn Stage.reset(mut s: Stage, scale: u64, scales: u64, area: Area, image_w: u64, margin: u64) {
+    let n = whole(area.w)
+    let lead = if area.x > 0 { margin } else { 0 }
+    let read = lead + if area.x + area.w < image_w { area.w + margin } else { n }
+    s.x.reset(Need.of(0, scale, scales), n)
+    s.y.reset(Need.of(1, scale, scales), n)
+    s.b.reset(Need.of(2, scale, scales), n)
+    s.above.reset(read + LANES)
+    s.here.reset(read + LANES)
+    s.scale = scale
+    s.at = area.x / LANES
+    s.w = area.w
+    s.lead = lead
+    s.read = read
+    s.from = area.y
+    s.to = area.y + area.h
+}
+
+/// Reusable per-worker scratch for scoring blocks.
+priv struct Scratch { fine: Stage, coarse: Stage }
+
+pub fn Scratch.new() -> Scratch {
+    Scratch { fine: Stage.empty(), coarse: Stage.empty() }
+}
+
+/// Reusable buffers for scoring video frames serially on one worker without reallocating.
+pub struct MetricWorkspace { priv scratch: Scratch, priv q0: Quarter, priv q2: Quarter }
+
+pub fn MetricWorkspace.new() -> MetricWorkspace {
+    MetricWorkspace { scratch: Scratch.new(), q0: Quarter.empty(), q2: Quarter.empty() }
+}
+
+/// Takes row `t - REACH` from `here`, and measures the row [[REACH]] above it. Counting rows from
+/// [[REACH]] keeps the blank ones above the image from going negative. A `kept` original supplies
+/// its XYB rows itself.
+priv fn Stage.push(mut s: Stage, t: u64, blank: bool, kept: [Level]) {
+    if t < s.from || t >= s.to + 2 * REACH { return }
+    if blank {
+        s.x.push_blank(t, OUTSIDE[0])
+        s.y.push_blank(t, OUTSIDE[1])
+        s.b.push_blank(t, OUTSIDE[2])
+    } else {
+        let lanes = whole(s.w) / LANES
+        if kept.is_empty() {
+            s.here.a.convert(s.lead, s.read, s.w, mut s.x.a, mut s.y.a, mut s.b.a, t)
+        } else {
+            kept[s.scale].load(t - REACH, s.at, mut s.x.a, mut s.y.a, mut s.b.a, t)
+        }
+        s.here.b.convert(s.lead, s.read, s.w, mut s.x.b, mut s.y.b, mut s.b.b, t)
+        s.x.push(t, lanes)
+        s.y.push(t, lanes)
+        s.b.push(t, lanes)
+    }
+    let start = s.from + 2 * REACH
+    if t >= start && s.ink.on {
+        let at = (t - start) * s.ink.stride
+        let end = at + s.ink.stride
+        s.x.paint(t - REACH, s.ink.shares[0], mut s.ink.out[at..end])
+        s.y.paint(t - REACH, s.ink.shares[1], mut s.ink.out[at..end])
+        s.b.paint(t - REACH, s.ink.shares[2], mut s.ink.out[at..end])
+    } else if t >= start {
+        if (t - start) % 2 == 1 {
+            s.x.measure_pair(t - REACH - 1, s.w)
+            s.y.measure_pair(t - REACH - 1, s.w)
+            s.b.measure_pair(t - REACH - 1, s.w)
+        } else if t + 1 == s.to + 2 * REACH {
+            s.x.measure(t - REACH, s.w)
+            s.y.measure(t - REACH, s.w)
+            s.b.measure(t - REACH, s.w)
+        }
+    }
+}
+
+/// Writes a row to its three XYB windows at position `t`, with [[OUTSIDE]] past the image's edges.
+priv fn Planes.convert(
+    p: Planes, lead: u64, read: u64, w: u64,
+    mut x: Window<simd<f32, 8>>, mut y: Window<simd<f32, 8>>, mut b: Window<simd<f32, 8>>, t: u64,
+) {
+    // The windows keep one pad vector (PAD = 8 floats) on each side.
+    let out = [splat(OUTSIDE[0]), splat(OUTSIDE[1]), splat(OUTSIDE[2])]
+    let before = std.num.min(lead, PAD)
+    let before_v = before / LANES
+    let first = lead - before
+    let lanes = whole(w) / LANES
+    let nv = std.num.min(read - first, before + whole(w) + PAD) / LANES
+    let from_v = 1 - before_v
+    let to_x = x.row_mut(t)
+    let to_y = y.row_mut(t)
+    let to_b = b.row_mut(t)
+    if from_v > 0 {
+        to_x[0] = out[0]
+        to_y[0] = out[1]
+        to_b[0] = out[2]
+    }
+    let n = nv * LANES
+    xyb_row(p.r[first..first + n], p.g[first..first + n], p.b[first..first + n],
+        mut to_x[from_v..from_v + nv], mut to_y[from_v..from_v + nv], mut to_b[from_v..from_v + nv])
+    if n < before + w + PAD {
+        let rem = w % LANES
+        if rem != 0 {
+            let keep = first_lanes(rem)
+            to_x[lanes] = std.simd.f32x8.select(keep, to_x[lanes], out[0])
+            to_y[lanes] = std.simd.f32x8.select(keep, to_y[lanes], out[1])
+            to_b[lanes] = std.simd.f32x8.select(keep, to_b[lanes], out[2])
+        }
+        to_x[lanes + 1] = out[0]
+        to_y[lanes + 1] = out[1]
+        to_b[lanes + 1] = out[2]
+    }
+}
+
+/// Halves this row and the one below, from column `from` on, into six planes `stride` apart.
+priv fn Pair.store_half(above: Pair, below: Pair, from: u64, n: u64, stride: u64, both: bool, mut out: [f32]) {
+    if both {
+        halve(above.a.r[from..], below.a.r[from..], mut out[0..n])
+        halve(above.a.g[from..], below.a.g[from..], mut out[stride..stride + n])
+        halve(above.a.b[from..], below.a.b[from..], mut out[2 * stride..2 * stride + n])
+    }
+    halve(above.b.r[from..], below.b.r[from..], mut out[3 * stride..3 * stride + n])
+    halve(above.b.g[from..], below.b.g[from..], mut out[4 * stride..4 * stride + n])
+    halve(above.b.b[from..], below.b.b[from..], mut out[5 * stride..5 * stride + n])
+}
+
+/// Makes this row the first `n` columns of the half-size one of the two given. `both` is false when
+/// the original's side isn't needed.
+priv fn Pair.halve_of(mut p: Pair, above: Pair, below: Pair, n: u64, both: bool) {
+    if both {
+        halve(above.a.r, below.a.r, mut p.a.r[0..n])
+        halve(above.a.g, below.a.g, mut p.a.g[0..n])
+        halve(above.a.b, below.a.b, mut p.a.b[0..n])
+    }
+    halve(above.b.r, below.b.r, mut p.b.r[0..n])
+    halve(above.b.g, below.b.g, mut p.b.g[0..n])
+    halve(above.b.b, below.b.b, mut p.b.b[0..n])
+}
+
+/// Repeats the last column of an odd-width block, so halving can always read pairs.
+priv fn Stage.repeat_last(mut s: Stage) {
+    if s.w % 2 == 1 {
+        s.here.a.repeat_last(s.lead + s.w)
+        s.here.b.repeat_last(s.lead + s.w)
+    }
+}
+
+pub fn Planes.repeat_last(mut p: Planes, end: u64) {
+    p.r[end] = p.r[end - 1]
+    p.g[end] = p.g[end - 1]
+    p.b[end] = p.b[end - 1]
+}
+
+/// Scores the block `area` at scale `scale` and, below it, at the next one, reusing `scratch` and `quarter`.
+/// With a `kept` original, image 0 is never asked of `rows`.
+priv fn score_block_into<R: Rows>(
+    rows: R, kept: [Level], area: Area, scale: u64, scales: u64, mut scratch: Scratch, move quarter: Vec<f32>,
+) -> Block {
+    let fresh = kept.is_empty()
+    let w = rows.width()
+    let h = rows.height()
+    let has_coarse = scale + 1 < scales
+    let has_quarter = scale + 2 < scales && !scratch.fine.ink.on
+    let half = half_of(area)
+    scratch.fine.reset(scale, scales, area, w, 2 * PAD)
+    scratch.coarse.reset(scale + 1, scales, half, (w + 1) / 2, PAD)
+    let stride = (half.w + 1) / 2
+    if has_quarter {
+        let need = (half.h + 1) / 2 * 6 * stride
+        if quarter.len() < need { quarter = Vec.filled(need, 0.0) }
+    }
+    let reach = if has_coarse { 2 * REACH } else { REACH }
+    // `y` runs `2 * REACH` ahead of the image's rows, for the same reason `t` does in `Stage.push`.
+    for ahead in area.y + 2 * REACH - reach..area.y + area.h + area.h % 2 + 2 * REACH + reach {
+        let inside = ahead >= 2 * REACH && ahead - 2 * REACH < h
+        if inside {
+            let y = ahead - 2 * REACH
+            std.mem.swap(mut scratch.fine.above, mut scratch.fine.here)
+            if fresh { scratch.fine.here.a.read(rows, 0, y, area.x - scratch.fine.lead, scratch.fine.read) }
+            scratch.fine.here.b.read(rows, 1, y, area.x - scratch.fine.lead, scratch.fine.read)
+            scratch.fine.repeat_last()
+        }
+        if ahead >= REACH { scratch.fine.push(ahead - REACH, !inside, kept) }
+        if !has_coarse { continue }
+        // The last row of an odd height stands for a pair of its own, and the blank row after it
+        // then completes nothing.
+        let alone = h % 2 == 1 && ahead == h - 1 + 2 * REACH
+        if alone || ahead % 2 == 1 && ahead != h + 2 * REACH {
+            if inside {
+                std.mem.swap(mut scratch.coarse.above, mut scratch.coarse.here)
+                if alone {
+                    scratch.coarse.here.halve_of(scratch.fine.here, scratch.fine.here, scratch.coarse.read, fresh)
+                } else {
+                    scratch.coarse.here.halve_of(scratch.fine.above, scratch.fine.here, scratch.coarse.read, fresh)
+                }
+                scratch.coarse.repeat_last()
+            }
+            scratch.coarse.push(ahead / 2, !inside, kept)
+            if inside && has_quarter {
+                scratch.coarse.shrink((ahead - 2 * REACH) / 2, (h + 1) / 2, stride, fresh, mut quarter)
+            }
+        }
+    }
+    Block {
+        fine: [scratch.fine.x.norms, scratch.fine.y.norms, scratch.fine.b.norms],
+        coarse: [scratch.coarse.x.norms, scratch.coarse.y.norms, scratch.coarse.b.norms],
+        quarter,
+        stride,
+    }
+}
+
+priv fn half_of(a: Area) -> Area { Area { x: a.x / 2, y: a.y / 2, w: (a.w + 1) / 2, h: (a.h + 1) / 2 } }
+
+pub fn Planes.read<R: Rows>(mut p: Planes, rows: R, which: u64, y: u64, x: u64, n: u64) {
+    rows.linear(which, y, x, mut p.r[0..n], mut p.g[0..n], mut p.b[0..n])
+}
+
+/// Stores the half-size row that row `y` completes, when it belongs to this block.
+priv fn Stage.shrink(s: Stage, y: u64, h: u64, stride: u64, both: bool, mut out: [f32]) {
+    let alone = y % 2 == 0 && y + 1 == h
+    if y < s.from || y >= s.to || y % 2 == 0 && !alone { return }
+    let at = (y - s.from) / 2 * 6 * stride
+    if alone {
+        s.here.store_half(s.here, s.lead, (s.w + 1) / 2, stride, both, mut out[at..at + 6 * stride])
+    } else {
+        s.above.store_half(s.here, s.lead, (s.w + 1) / 2, stride, both, mut out[at..at + 6 * stride])
+    }
+}
+
+/// How many scales the reference reaches: it stops once the previous scale is under 8 pixels.
+priv fn scales_for(w: u64, h: u64) -> u64 {
+    loop (n: u64 = 1, w: u64 = w, h: u64 = h) {
+        if n == SCALES || w < 8 || h < 8 { break n }
+        continue(n + 1, (w + 1) / 2, (h + 1) / 2)
+    }
+}
+
+/// Widest block. The windows of both its scales then about fill a core's L2.
+priv const WIDEST: u64 = 320
+/// Blocks per worker, so that a slow one doesn't leave the rest waiting.
+priv const SPARE: u64 = 3
+
+/// Cuts `size` into `parts` about equal steps that divide by `unit`.
+priv fn step_for(size: u64, parts: u64, unit: u64) -> u64 { std.num.max((size + parts * unit - 1) / (parts * unit) * unit, unit) }
+
+/// Plans one scale for `workers` threads.
+pub fn Grid.new(w: u64, h: u64, workers: u64) -> Grid {
+    let step_x = step_for(w, (w + WIDEST - 1) / WIDEST, 32)
+    // The last column takes what is left, unless that is too narrow to border its neighbour.
+    let columns = std.num.max((w + step_x - 1 - 2 * PAD) / step_x, 1)
+    let step_y = if workers == 1 { step_for(h, 1, 4) } else { std.num.max(step_for(h, (workers * SPARE + columns - 1) / columns, 4), 16) }
+    Grid { w, h, columns, step_x, step_y }
+}
+
+pub fn Grid.blocks(g: Grid) -> u64 { (g.h + g.step_y - 1) / g.step_y * g.columns }
+
+pub fn Grid.area(g: Grid, i: u64) -> Area {
+    let column = i % g.columns
+    let x = column * g.step_x
+    let y = i / g.columns * g.step_y
+    Area { x, y, w: if column + 1 == g.columns { g.w - x } else { g.step_x }, h: std.num.min(g.step_y, g.h - y) }
+}
+
+/// The SSIMULACRA 2 score of a distorted image against its original: 100 for identical images,
+/// falling without bound as they drift apart. Both sides must be at least 8 pixels. The last bits
+/// depend on how the full size is cut into blocks, which `grid` can set.
+priv fn compare<R: Rows + std.Shareable>(rows: R, workers: u64, grid: Option<Grid> = .None) -> f64 needs { std.tasks.Tasks } {
+    if workers <= 1 {
+        let ws = MetricWorkspace.new()
+        return compare_serial(rows, [], mut ws)
+    }
+    let scales = scales_for(rows.width(), rows.height())
+    let (quarter, error) = score_scale(rows, 0, scales, workers, grid)
+    finish_pyramid(move quarter, error, scales, workers)
+}
+
+/// Scores scales 2..`scales` starting from `quarter` and returns the final score.
+priv fn finish_pyramid(move quarter: Quarter, error: f64, scales: u64, workers: u64) -> f64 needs { std.tasks.Tasks } {
+    let total = error
+    for i in 1..(scales + 1) / 2 {
+        let (next, more) = score_scale(quarter, 2 * i, scales, workers)
+        quarter = next
+        total += more
+    }
+    score_of(total)
+}
+
+/// Single-worker scoring reusing `ws`'s stages and flat quarter buffers across frames. `kept` is
+/// empty, or the original's [[level_pyramid]].
+priv fn compare_serial<R: Rows>(rows: R, kept: [Level], mut ws: MetricWorkspace) -> f64 {
+    let scales = scales_for(rows.width(), rows.height())
+    let error = score_scale_serial(rows, kept, 0, scales, mut ws.scratch, mut ws.q0)
+    if scales > 2 { error += score_scale_serial(ws.q0, kept, 2, scales, mut ws.scratch, mut ws.q2) }
+    if scales > 4 { error += score_scale_serial(ws.q2, kept, 4, scales, mut ws.scratch, mut ws.q0) }
+    score_of(error)
+}
+
+priv fn score_scale_serial<R: Rows>(rows: R, kept: [Level], scale: u64, scales: u64, mut scratch: Scratch, mut next_q: Quarter) -> f64 {
+    let w = rows.width()
+    let h = rows.height()
+    let grid = Grid.new(w, h, 1)
+    let n_blocks = grid.blocks()
+    let has_quarter = scale + 2 < scales
+    next_q.grid = grid
+    next_q.w = (w + 3) / 4
+    next_q.h = (h + 3) / 4
+    while next_q.blocks.len() < n_blocks { next_q.blocks.push(Block.empty()) }
+    let fine = [NO_ERROR; 3]
+    let coarse = [NO_ERROR; 3]
+    for i in 0..n_blocks {
+        let qbuf = if has_quarter { std.mem.take(mut next_q.blocks[i].quarter) } else { [] }
+        let blk = score_block_into(rows, kept, grid.area(i), scale, scales, mut scratch, move qbuf)
+        for c in 0..CHANNELS {
+            fine[c].add(blk.fine[c])
+            coarse[c].add(blk.coarse[c])
+        }
+        if has_quarter { next_q.blocks[i] = move blk }
+    }
+    let error: f64 = 0.0
+    for c in 0..CHANNELS {
+        error += fine[c].weighed(w * h, c, scale, scales)
+        if scale + 1 < scales { error += coarse[c].weighed((w + 1) / 2 * ((h + 1) / 2), c, scale + 1, scales) }
+    }
+    error
+}
+
+/// An original's XYB at one scale, as the windows hold it: each row is three channels of `stride`
+/// vectors, with a vector of [[OUTSIDE]] before it and more past the image's right edge.
+priv struct Level { xyb: Vec<simd<f32, 8>>, stride: u64 }
+
+/// Every scale of one picture, halved in linear RGB like the streamed pyramid.
+priv fn level_pyramid(p: Picture) -> Vec<Level> {
+    let w = p.w
+    let h = p.h
+    let step = whole(w)
+    let now = Planes.new(step * h)
+    for y in 0..h {
+        let at = y * step
+        p.linear(y, 0, .None, mut now.r[at..at + step], mut now.g[at..at + step], mut now.b[at..at + step])
+    }
+    let levels: Vec<Level> = []
+    for _ in 0..scales_for(p.w, p.h) {
+        let step = whole(w)
+        let stride = step / LANES + 2
+        let n = stride - 2
+        let xyb = Vec.filled(h * 3 * stride, splat(0.0))
+        for i in 0..xyb.len() { xyb[i] = splat(OUTSIDE[i / stride % 3]) }
+        let x = Vec.filled(n, splat(0.0))
+        let yy = Vec.filled(n, splat(0.0))
+        let b = Vec.filled(n, splat(0.0))
+        for y in 0..h {
+            let at = y * step
+            let out = y * 3 * stride
+            xyb_row(now.r[at..at + step], now.g[at..at + step], now.b[at..at + step],
+                mut x[0..n], mut yy[0..n], mut b[0..n])
+            if w % LANES != 0 {
+                let keep = first_lanes(w % LANES)
+                x[n - 1] = std.simd.f32x8.select(keep, x[n - 1], splat(OUTSIDE[0]))
+                yy[n - 1] = std.simd.f32x8.select(keep, yy[n - 1], splat(OUTSIDE[1]))
+                b[n - 1] = std.simd.f32x8.select(keep, b[n - 1], splat(OUTSIDE[2]))
+            }
+            place(x, mut xyb[out + 1..out + 1 + n])
+            place(yy, mut xyb[out + stride + 1..out + stride + 1 + n])
+            place(b, mut xyb[out + 2 * stride + 1..out + 2 * stride + 1 + n])
+        }
+        levels.push(Level { xyb: move xyb, stride })
+        let half_w = (w + 1) / 2
+        let half_h = (h + 1) / 2
+        let half_step = whole(half_w)
+        if w % 2 == 1 {
+            for y in 0..h { now.repeat_last(y * step + w) }
+        }
+        let next = Planes.new(half_step * half_h)
+        for y in 0..half_h {
+            let above = 2 * y * step
+            let below = std.num.min(2 * y + 1, h - 1) * step
+            let out = y * half_step
+            halve(now.r[above..], now.r[below..], mut next.r[out..out + half_w])
+            halve(now.g[above..], now.g[below..], mut next.g[out..out + half_w])
+            halve(now.b[above..], now.b[below..], mut next.b[out..out + half_w])
+        }
+        now = move next
+        w = half_w
+        h = half_h
+    }
+    levels
+}
+
+priv fn place(row: [simd<f32, 8>], mut to: [simd<f32, 8>]) { let _ = to.copy_from(row) }
+
+/// Writes row `y` from vector `at` on to the three windows at position `t`.
+priv fn Level.load(
+    l: Level, y: u64, at: u64,
+    mut x: Window<simd<f32, 8>>, mut yy: Window<simd<f32, 8>>, mut b: Window<simd<f32, 8>>, t: u64,
+) {
+    let from = y * 3 * l.stride + at
+    let to_x = x.row_mut(t)
+    let to_y = yy.row_mut(t)
+    let to_b = b.row_mut(t)
+    let n = to_x.len()
+    let _ = to_x.copy_from(l.xyb[from..from + n])
+    let _ = to_y.copy_from(l.xyb[from + l.stride..from + l.stride + n])
+    let _ = to_b.copy_from(l.xyb[from + 2 * l.stride..from + 2 * l.stride + n])
+}
+
+/// Scores `scale` and the one below it. Returns the scale two below, and the share of the weighted
+/// error.
+priv fn score_scale<R: Rows + std.Shareable>(rows: R, scale: u64, scales: u64, workers: u64, cut: Option<Grid> = .None) -> (Quarter, f64) needs { std.tasks.Tasks } {
+    let w = rows.width()
+    let h = rows.height()
+    let grid = cut ?? Grid.new(w, h, workers)
+    let n_blocks = grid.blocks()
+    let actual = std.num.min(n_blocks, workers)
+    let next = std.sync.Atomic.new(0u64)
+    let parts = std.tasks.for_n_bounded(actual, actual) { _ =>
+        let scratch = Scratch.new()
+        let done: Vec<(u64, Block)> = []
+        loop {
+            let i = next.fetch_add(1, .Relaxed)
+            if i >= n_blocks { break }
+            done.push((i, score_block_into(rows, [], grid.area(i), scale, scales, mut scratch, [])))
+        }
+        done
+    }
+    finish_scale(move parts, grid, scale, scales)
+}
+
+/// Gathers worker block results in grid order and returns their quarter grid and weighted error.
+priv fn finish_scale(move parts: Vec<Vec<(u64, Block)>>, grid: Grid, scale: u64, scales: u64) -> (Quarter, f64) {
+    let w = grid.w
+    let h = grid.h
+    let blocks: Vec<Block> = [Block.empty() for _ in 0..grid.blocks()]
+    for p in 0..parts.len() {
+        while !parts[p].is_empty() {
+            let (idx, blk) = parts[p].pop() ?? break
+            blocks[idx] = move blk
+        }
+    }
+    let error: f64 = 0.0
+    for c in 0..CHANNELS {
+        let fine = NO_ERROR
+        let coarse = NO_ERROR
+        for b in blocks {
+            fine.add(b.fine[c])
+            coarse.add(b.coarse[c])
+        }
+        error += fine.weighed(w * h, c, scale, scales)
+        if scale + 1 < scales { error += coarse.weighed((w + 1) / 2 * ((h + 1) / 2), c, scale + 1, scales) }
+    }
+    (Quarter { grid, w: (w + 3) / 4, h: (h + 3) / 4, blocks }, error)
+}
+
+/// How many threads to use: one for each physical core. The kernels keep a core's vector units and
+/// L2 busy on their own, so a second thread on the same core only slows both down.
+priv fn cores() -> u64 needs { std.sys.Fs, std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    let all = (std.sys.Fs.read_text("/sys/devices/system/cpu/online") ?? "") == "0-${width - 1}\n"
+    let paired = (std.sys.Fs.read_text("/sys/devices/system/cpu/smt/active") ?? "") == "1\n"
+    if all && paired { width / 2 } else { width }
+}

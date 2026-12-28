@@ -1,0 +1,199 @@
+/// What a video's or a tagged PNG's numbers mean: the YUV matrix, transfer curve and primaries, by
+/// name or by their H.273 code.
+namespace lacra
+
+/// The colour description of one video, from the command line or the file's own tags; empty means
+/// nothing was said.
+pub struct ColourNames { matrix: str = "", transfer: str = "", primaries: str = "", full_range: bool = false }
+
+/// A name or code this program can't convert from.
+pub struct UnknownColour { kind: str, name: str }
+
+/// From YUV samples to linear sRGB, where 1.0 is the 255 nits the metric takes SDR white to be.
+pub struct YuvProfile {
+    priv luma: Unpacker,
+    priv chroma: Unpacker,
+    priv to_rgb: Matrix,
+    /// Cb and Cr carry scaled blue and red differences from luma.
+    priv differences: bool,
+    priv tone: Tone,
+    priv mix: Option<Matrix>,
+}
+
+/// Says so when just one side is HDR, since such a pair is rarely meant.
+priv fn warn_if_mixed(a: str, a_hdr: bool, b: str, b_hdr: bool) needs { std.sys.Stdio } {
+    if a_hdr == b_hdr { return }
+    let (hdr, sdr) = if a_hdr { (a.clone(), b.clone()) } else { (b.clone(), a.clone()) }
+    std.sys.Stdio.eprintln("warning: $hdr is HDR and $sdr is SDR; each was decoded in its own colour space")
+}
+
+/// How a YUV matrix is defined.
+@derive(Copy)
+priv enum Weights {
+    /// By the luminance weights of red and blue.
+    Luma { red: f64, blue: f64 }
+    /// By the luminance of the primaries.
+    Primaries
+    /// Y, Cb and Cr hold green, blue and red.
+    Identity
+    YCgCo
+}
+
+/// Chromaticities of red, green and blue, then white.
+@derive(Copy)
+priv struct Gamut { rgb: [f64; 6], white: [f64; 2] }
+
+priv const D65: [f64; 2] = [0.3127, 0.329]
+priv const ILLUMINANT_C: [f64; 2] = [0.31, 0.316]
+
+/// Takes what `names` leaves out from the file's `tags`, and what those leave out from the frame
+/// size, the way mpv does.
+pub fn YuvProfile.new(names: ColourNames, tags: ColourNames, shape: FrameShape) -> YuvProfile fails { UnknownColour } {
+    let w = shape.w
+    let h = shape.h
+    let full_range = names.full_range || tags.full_range
+    let matrix = said(names.matrix, tags.matrix) ?? if w >= 1280 || h > 576 { "709" } else if h == 576 { "470bg" } else { "170m" }
+    let weights = weights_of(matrix)?
+    let red = if weights is .Luma { red, .. } { red } else { 0.0 }
+    let primaries = if said(names.primaries, tags.primaries) is .Some(name) {
+        name
+    } else if red == 0.2627 {
+        "2020"
+    } else if w >= 1280 || h > 576 || red == 0.2126 {
+        "709"
+    } else if h == 576 {
+        "470bg"
+    } else if h == 480 || h == 488 {
+        "170m"
+    } else {
+        "709"
+    }
+    let gamut = gamut_of(primaries)?
+    let (tone, mix) = light_of(said(names.transfer, tags.transfer) ?? "1886", gamut)?
+
+    let step = (1u64 << (shape.depth - 8)).to_f64()
+    let top = (1u64 << shape.depth).to_f64() - 1.0
+    let mid = 128.0 * step
+    let size = shape.sample_bytes()
+    let luma = if full_range {
+        Unpacker.new(size, 0, 1.0 / top, 0.0, 0.0)
+    } else {
+        Unpacker.new(size, 0, 1.0 / (219.0 * step), -16.0 / 219.0, 0.0)
+    }
+    let chroma = if weights is .Identity {
+        luma
+    } else if full_range {
+        Unpacker.new(size, shape.sub_x, 1.0 / top, -mid / top, -0.5)
+    } else {
+        Unpacker.new(size, shape.sub_x, 1.0 / (224.0 * step), -128.0 / 224.0, -0.5)
+    }
+    YuvProfile {
+        luma,
+        chroma,
+        differences: weights is .Luma { .. } | .Primaries,
+        to_rgb: match weights {
+            .Luma { red, blue } => yuv_to_rgb(red, blue)
+            .Primaries => {
+                let to_xyz = gamut.to_xyz()
+                yuv_to_rgb(to_xyz.m[3], to_xyz.m[5])
+            }
+            .Identity => Matrix.of([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+            .YCgCo => Matrix.of([1.0, -1.0, 1.0, 1.0, 1.0, 0.0, 1.0, -1.0, -1.0])
+        },
+        tone: move tone,
+        mix,
+    }
+}
+
+/// From a PNG's `cICP` codes, or `.None` if they can't be converted from. What they leave
+/// unspecified is sRGB's. Anything but full-range RGB is not read.
+priv fn cicp_profile(codes: [u8; 4]) -> Option<Profile> {
+    if codes[2] != 0 || codes[3] != 1 { return .None }
+    let gamut = gamut_of(said("", "${codes[0]}") ?? "srgb") catch { _ => return .None }
+    let (tone, mix) = light_of(said("", "${codes[1]}") ?? "srgb", gamut) catch { _ => return .None }
+    // Viewers show stills tagged with a video curve, as ffmpeg tags extracted frames, like untagged
+    // ones. Reading the tag as BT.1886 would part a frame from a JPEG with the very same pixels.
+    if tone is .Bt1886 { tone = .Srgb }
+    .Some(Profile { tones: [move tone], mix })
+}
+
+priv fn Gamut.to_xyz(g: Gamut) -> Matrix { rgb_to_xyz(g.rgb, xyz_of(g.white[0], g.white[1])) }
+
+/// How encoded RGB becomes linear sRGB: a curve, then a matrix unless it would do nothing.
+priv fn light_of(transfer: str, gamut: Gamut) -> (Tone, Option<Matrix>) fails { UnknownColour } {
+    let to_xyz = gamut.to_xyz()
+    let tone = tone_of(transfer, [to_xyz.m[3].to_f32(), to_xyz.m[4].to_f32(), to_xyz.m[5].to_f32()])?
+    let from_srgb = rgb_to_xyz(SRGB_XY, d65())
+    // The reference scales its opsin matrix by the peak; scaling the light that goes in is the same.
+    let gain = tone.peak() / SDR_WHITE
+    let mix = from_srgb.inverse().times(adapt(xyz_of(gamut.white[0], gamut.white[1]), d65())).times(to_xyz).times(Matrix.diagonal([gain; 3]))
+    (move tone, if mix.near(IDENTITY, 1.0e-9) { .None } else { .Some(mix) })
+}
+
+/// The inverse of `Y = red R + green G + blue B` with colour differences scaled to `-0.5..0.5`.
+priv fn yuv_to_rgb(red: f64, blue: f64) -> Matrix {
+    let green = 1.0 - red - blue
+    let u = 2.0 * (1.0 - blue)
+    let v = 2.0 * (1.0 - red)
+    Matrix.of([1.0, 0.0, v, 1.0, -blue * u / green, -red * v / green, 1.0, u, 0.0])
+}
+
+/// The user's word if there is one, else the file's. Calling a colour unspecified asks for the
+/// guess, so a flag can also overrule a wrong tag that way.
+priv fn said(flag: str, tag: str) -> Option<str> {
+    let name = std.text.ascii_lower_str(if flag.is_empty() { tag } else { flag })
+    if name == "" || name == "2" || name == "unspecified" || name == "unknown" { .None } else { .Some(name) }
+}
+
+priv fn weights_of(name: str) -> Weights fails { UnknownColour } {
+    match name {
+        "0" | "identity" | "rgb" | "gbr" | "srgb" | "smpte428" | "xyz" => .Identity
+        "1" | "709" | "bt709" => .Luma { red: 0.2126, blue: 0.0722 }
+        "4" | "470m" | "bt470m" | "fcc" => .Luma { red: 0.3, blue: 0.11 }
+        "5" | "470bg" | "bt470bg" | "601-625" | "bt601-625" | "pal" => .Luma { red: 0.299, blue: 0.114 }
+        "6" | "170m" | "smpte170m" | "601-525" | "bt601-525" | "601" | "bt601" | "ntsc" => .Luma { red: 0.299, blue: 0.114 }
+        "7" | "240m" | "smpte240m" => .Luma { red: 0.212, blue: 0.087 }
+        "8" | "ycgco" => .YCgCo
+        "9" | "2020" | "2020ncl" | "2020-ncl" | "bt2020" | "bt2020ncl" | "bt2020-ncl" | "bt2020nc" => .Luma { red: 0.2627, blue: 0.0593 }
+        "12" | "cd-ncl" | "chroma-derived-nc" => .Primaries
+        _ => fail UnknownColour { kind: "matrix", name: name.clone() }
+    }
+}
+
+priv fn gamut_of(name: str) -> Gamut fails { UnknownColour } {
+    match name {
+        "1" | "709" | "bt709" | "1361" | "bt1361" | "srgb" => Gamut { rgb: SRGB_XY, white: D65 }
+        "4" | "470m" | "bt470m" => Gamut { rgb: [0.67, 0.33, 0.21, 0.71, 0.14, 0.08], white: ILLUMINANT_C }
+        "5" | "470bg" | "bt470bg" | "601-625" | "bt601-625" | "pal" => Gamut { rgb: [0.64, 0.33, 0.29, 0.6, 0.15, 0.06], white: D65 }
+        "6" | "170m" | "smpte170m" | "601-525" | "bt601-525" | "601" | "bt601" | "ntsc" | "7" | "240m" | "smpte240m" =>
+            Gamut { rgb: [0.63, 0.34, 0.31, 0.595, 0.155, 0.07], white: D65 }
+        "8" | "film" | "c" => Gamut { rgb: [0.681, 0.319, 0.243, 0.692, 0.145, 0.049], white: ILLUMINANT_C }
+        "9" | "2020" | "bt2020" | "2100" | "bt2100" => Gamut { rgb: [0.708, 0.292, 0.17, 0.797, 0.131, 0.046], white: D65 }
+        "11" | "p3" | "p3dci" | "p3-dci" | "431" | "smpte431" => Gamut { rgb: P3_XY, white: [0.314, 0.351] }
+        "12" | "p3display" | "p3-display" | "432" | "smpte432" => Gamut { rgb: P3_XY, white: D65 }
+        "22" | "3213" | "tech3213" | "ebu3213" => Gamut { rgb: [0.63, 0.34, 0.295, 0.605, 0.155, 0.077], white: D65 }
+        _ => fail UnknownColour { kind: "primaries", name: name.clone() }
+    }
+}
+
+priv const P3_XY: [f64; 6] = [0.68, 0.32, 0.265, 0.69, 0.15, 0.06]
+
+/// `luminance` is how much red, green and blue add to it, which only HLG needs.
+priv fn tone_of(name: str, luminance: [f32; 3]) -> Tone fails { UnknownColour } {
+    match name {
+        "1" | "709" | "bt709" | "1886" | "bt1886" | "1361" | "bt1361" | "bt1361e" => .Bt1886
+        "6" | "601" | "bt601" | "ntsc" | "170m" | "smpte170m" | "1358" | "bt1358" | "1700" | "bt1700" => .Bt1886
+        "7" | "240m" | "smpte240m" => .Bt1886
+        "14" | "15" | "2020" | "bt2020" | "2020-10" | "bt2020-10" | "2020-12" | "bt2020-12" => .Bt1886
+        "4" | "470m" | "bt470m" | "pal" | "gamma22" => Tone.sampled({ v => std.f64.pow(v, 2.2) })
+        "5" | "470bg" | "bt470bg" | "gamma28" => Tone.sampled({ v => std.f64.pow(v, 2.8) })
+        "8" | "linear" => .Linear
+        "9" | "log100" => Tone.sampled({ v => std.f64.pow(10.0, 2.0 * (v - 1.0)) })
+        "10" | "log316" => Tone.sampled({ v => std.f64.pow(10.0, 2.5 * (v - 1.0)) })
+        "11" | "xvycc" | "iec61966-2-4" => Tone.xvycc()
+        "13" | "srgb" | "iec61966-2-1" => .Srgb
+        "16" | "pq" | "2084" | "smpte2084" | "2100" | "bt2100" => .Pq
+        "18" | "hlg" | "b67" | "arib-b67" | "arib-std-b67" => Tone.hlg(luminance)
+        _ => fail UnknownColour { kind: "transfer", name: name.clone() }
+    }
+}
