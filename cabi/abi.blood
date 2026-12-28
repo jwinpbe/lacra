@@ -1,0 +1,34 @@
+namespace cabi
+
+/// `score` is valid only on `Ok`. A trap or out-of-memory returns zero, so `Trapped` stays first.
+@repr(i32) @derive(Copy)
+pub enum Status { Trapped, Ok, Unreadable, BadSize }
+
+/// Scores two image files.
+@export("lacra_score_files")
+pub fn c_score_files(original: std.ffi.CStr, distorted: std.ffi.CStr, mut score: f64) -> Status {
+    score = std.f64.NAN
+    provide { std.sys.SystemFs, std.sys.SystemStdio, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        try {
+            score = lacra.score_files(original.to_str()?, distorted.to_str()?)?
+            .Ok
+        } catch {
+            lacra.Mismatch.Size | lacra.Mismatch.Sizes { .. } | lacra.Mismatch.TooSmall | lacra.Mismatch.NotFinite => .BadSize
+            std.Malformed { .. } | std.sys.IoError { .. } | lacra.Unreadable { .. } => .Unreadable
+        }
+    }
+}
+
+/// Scores two tightly packed 8-bit sRGB RGB buffers.
+@export("lacra_score_rgb8")
+pub fn c_score_rgb8(original: [u8], distorted: [u8], width: u32, height: u32, mut score: f64) -> Status {
+    score = std.f64.NAN
+    provide { std.tasks.PoolTasks } {
+        try {
+            score = lacra.score_pixels(original, distorted, width.to_u64(), height.to_u64(), .Rgb8)?
+            .Ok
+        } catch {
+            lacra.Mismatch.Size | lacra.Mismatch.Sizes { .. } | lacra.Mismatch.TooSmall | lacra.Mismatch.NotFinite => .BadSize
+        }
+    }
+}

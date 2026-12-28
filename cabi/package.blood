@@ -1,0 +1,7 @@
+/// A C interface to `lacra`.
+Package {
+    name: "cabi"
+    deps: [Dep { name: "lacra" }]
+    caps: [.Fs, .Stdio, .Process, .Scheduler]
+    ffi: Ffi { symbols: ["lacra_*"] }
+}
