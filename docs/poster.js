@@ -89,8 +89,9 @@
   addEventListener('pointerdown', e => { if (!woke) { pointer.x = e.clientX; pointer.y = e.clientY } }, true)
   addEventListener('pointermove', e => mouse = e.pointerType === 'mouse', {passive:true})
   addEventListener('soundstart', wake, {once:true})
-  $('top').addEventListener('pointermove', e => $('top').style.cursor = over(e) ? 'pointer' : '')
-  $('top').addEventListener('click', e => {
+  const dive = $('dive')
+  dive.addEventListener('pointermove', e => dive.style.cursor = over(e) ? 'pointer' : '')
+  dive.addEventListener('click', e => {
     if (!over(e)) return
     if (!woke) wake()
     // The press that woke it has made it flutter already.
