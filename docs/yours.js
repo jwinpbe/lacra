@@ -4,18 +4,29 @@
   const lines = Array.from({length:4}, () => reader(stage))
   const STALE = Symbol()
   // Everything about the open picture, and which of the files, searches and picks asked for is the latest.
-  let picture = null, opened = 0, asked = 0, picked = 0, painter = null, queue = Promise.resolve()
+  let picture = null, other = null, paired = null, opened = 0, asked = 0, picked = 0, painter = null, queue = Promise.resolve()
   // The question that's up, what each of them asks for, and the copy on show, if there is one.
-  let ask = 'size', shown = null, showing = 5e5, span = null
+  let ask = 'pair', shown = null, showing = 100, span = null
   const goal = {score:70, size:5e5}
   const moth = {drag:false, shy:-9, left:Infinity}
+  const touch = matchMedia('(pointer: coarse)').matches
 
   const weigh = n => n >= 999500 ? (n / 1e6).toFixed(2) + ' MB' : (n < 9950 ? (n / 1000).toFixed(1) : Math.round(n / 1000)) + ' KB'
   // Rounded down, so a copy that just misses 70 doesn't say 70.
   const mark = copy => points(Math.floor(copy.score))
-  const current = () => shown ? shown[ask] : goal[ask]
+  const isScore = () => ask === 'score' || ask === 'pair'
+  const current = () => ask === 'pair' ? (shown ? shown.score : 100) : (shown ? shown[ask] : goal[ask])
   const keepGoal = copy => { goal[ask] = ask === 'score' ? clamp(Math.floor(copy.score), 0, 100) : copy.size }
   const nudge = u => { target.value = clamp(u, 0, 1) * target.max; target.dispatchEvent(new Event('input')) }
+  const emptyHint = () => ask === 'pair'
+    ? (touch ? 'Tap the moth to pick two pictures to compare.\nIt stays on this device.' : 'Drop or paste two pictures to compare them.\nIt stays on this device.')
+    : (touch ? 'Tap the moth and pick a picture to make smaller.\nIt stays on this device.' : 'Drop or paste a picture to make a smaller JPEG.\nIt stays on this device.')
+  const openLabel = () => !picture ? (ask === 'pair' ? 'Open pictures' : 'Open a picture') : ask === 'pair' ? (other ? 'Open pictures' : 'Open copy') : 'Open another'
+  const setTab = to => {
+    ask = to
+    slab.classList.toggle('pair', to === 'pair')
+    for (const b of document.querySelectorAll('.asks button')) b.setAttribute('aria-pressed', String((b.id === 'pair' ? 'pair' : b.id === 'good' ? 'score' : 'size') === to))
+  }
   /** Round n down to a 1, 2 or 5 step so the ruler's low end lands on a clean mark. */
   const floor125 = n => { const u = 10 ** Math.floor(Math.log10(n)), m = n / u; return u * (m < 2 ? 1 : m < 5 ? 2 : 5) }
   /** Fit the size ruler around the original and every scored or sampled copy, frozen until the next search settles. */
@@ -33,7 +44,7 @@
   const range = () => picture ? (span ??= (fit(), span)) : [1e4, 1e7]
   const across = value => {
     const [least, most] = range()
-    return clamp(ask === 'score' ? value / 100 : Math.log(value / least) / Math.log(most / least), 0, 1)
+    return clamp(isScore() ? value / 100 : Math.log(value / least) / Math.log(most / least), 0, 1)
   }
 
   /** News goes under the moth until there's a picture, and by the figures after that. */
@@ -96,27 +107,7 @@
     if (drawn !== source) drawn.close()
     return canvas
   }
-  async function take(file) {
-    if (!file) return
-    Lacra.load()
-    Pages.go(slab)
-    const mine = ++opened
-    let pic
-    try { pic = await read(file) } catch (e) { return refuse(e.message) }
-    if (mine !== opened) return
-    stop()
-    dismiss()
-    const first = !picture
-    picture = pic
-    shown = null
-    span = null
-    fit()
-    if (goal.size >= pic.bytes) goal.size = near(pic.bytes / 2)
-    slab.classList.remove('found')
-    gauge.lay()
-    aim()
-    // Nobody should wait for the moth to leave.
-    if (big(pic)) sample(pic).catch(() => {})
+  async function reveal(pic, first) {
     if (first && !calm) {
       moth.left = performance.now() / 1000
       // The whole canvas goes, so the moth never meets its edge.
@@ -124,16 +115,129 @@
       $('sleeper').animate({transform:['none', `translateY(${-top - height * .8}px)`]}, {duration:520, easing:'cubic-bezier(.5,0,.85,.6)', fill:'forwards'})
       Sound.flutter(0, 1.3, .8, 16)
       await new Promise(done => setTimeout(done, 520))
-      if (picture !== pic) return
+      if (picture !== pic) return false
     }
     slab.classList.add('full')
-    $('open').textContent = 'Open another'
     stage.hidden = false
     slab.style.setProperty('--shape', pic.w / pic.h)
+    return true
+  }
+  async function take(list) {
+    const items = (list && typeof list.length === 'number' ? [...list] : list ? [list] : []).filter(Boolean)
+    if (!items.length) return
+    Lacra.load()
+    Pages.go(slab)
+    const mine = ++opened
+    if (items.length >= 2) {
+      let a, b
+      try { [a, b] = await Promise.all([read(items[0]), read(items[1])]) } catch (e) { return refuse(e.message) }
+      if (mine !== opened) return
+      if (a.w !== b.w || a.h !== b.h) return refuse(`Both pictures need the same size (${a.w}×${a.h} vs ${b.w}×${b.h}).`)
+      stop()
+      dismiss()
+      const first = !picture
+      setTab('pair')
+      picture = a; other = b; paired = null; shown = null; span = null
+      slab.classList.remove('found')
+      $('swap').hidden = true
+      $('open').textContent = openLabel()
+      gauge.lay()
+      aim()
+      if (!await reveal(a, first)) return
+      look.blind()
+      look.taken = look.turned = false
+      look.wipe(a.sheet, {time:460})
+      comparePair()
+      return
+    }
+    if (ask === 'pair' && picture && !other) {
+      let b
+      try { b = await read(items[0]) } catch (e) { return refuse(e.message) }
+      if (mine !== opened) return
+      if (b.w !== picture.w || b.h !== picture.h) return refuse(`Both pictures need the same size (${picture.w}×${picture.h} vs ${b.w}×${b.h}).`)
+      stop()
+      other = b; paired = null; shown = null
+      $('open').textContent = openLabel()
+      comparePair()
+      return
+    }
+    let pic
+    try { pic = await read(items[0]) } catch (e) { return refuse(e.message) }
+    if (mine !== opened) return
+    stop()
+    dismiss()
+    const first = !picture
+    picture = pic; other = null; paired = null; shown = null; span = null
+    fit()
+    if (goal.size >= pic.bytes) goal.size = near(pic.bytes / 2)
+    slab.classList.remove('found')
+    $('swap').hidden = true
+    $('open').textContent = openLabel()
+    gauge.lay()
+    aim()
+    // Nobody should wait for the moth to leave.
+    if (ask !== 'pair' && big(pic)) sample(pic).catch(() => {})
+    if (!await reveal(pic, first)) return
     look.blind()
     look.taken = look.turned = false
     look.wipe(pic.sheet, {time:460})
+    if (ask === 'pair') {
+      say('Now drop or open a copy to compare.')
+      return
+    }
     find()
+  }
+  function comparePair() {
+    stop()
+    const mine = asked, a = picture, b = other
+    if (!a || !b) return
+    if (paired) return showPair(paired, false)
+    queue = queue.then(() => mine === asked && scorePair(mine, a, b)).catch(e => {
+      if (e === STALE || mine !== asked) return
+      slab.classList.remove('looking')
+      refuse(e.message)
+    })
+  }
+  async function scorePair(mine, a, b) {
+    slab.classList.add('looking')
+    slab.classList.remove('found')
+    say('Comparing…')
+    $('word').classList.add('unseen')
+    if (look.view) { look.blind(); look.wipe(a.sheet, {up:true, time:300}) }
+    const hand = painter = Lacra.hire()
+    let res
+    try {
+      const module = await Lacra.load()
+      await Lacra.room()
+      if (mine !== asked) throw STALE
+      res = await under(lines.slice(0, 2), hand.ask({job:'compare', module, original:a.pixels, copy:b.pixels, width:a.w, height:a.h}), 700, () => mine === asked, true)
+    } finally { hand.quit() }
+    if (mine !== asked) throw STALE
+    const rgba = new Uint8ClampedArray(res.pixels), heat = squares(rgba, a.w, a.h, burnt), places = worst(heat)
+    const raw = await createImageBitmap(new ImageData(rgba, a.w, a.h)), damage = await shrink(raw, a.w, a.h)
+    raw.close()
+    if (mine !== asked) throw STALE
+    const view = {w:a.w, h:a.h, name:'Copy', original:a.original, sheet:a.sheet, glass:b.original, copy:b.sheet, damage, light:a.light, soft:a.soft, heat, calm:places.slice(0, 2), worst:places}
+    paired = {score:res.score, size:b.bytes, view, charted:true}
+    showPair(paired, true)
+  }
+  function showPair(res, fresh) {
+    const mine = ++picked, from = shown ? showing : 100, to = res.score
+    shown = res
+    slab.classList.remove('looking')
+    slab.classList.add('found')
+    $('swap').hidden = false
+    $('open').textContent = openLabel()
+    figures()
+    gauge.lay()
+    gauge.wake()
+    if (fresh) Sound.boom(.5)
+    look.put(res.view, {time:fresh ? 800 : 420, mode:fresh ? 'copy' : look.mode, step:u => {
+      if (mine !== picked) return
+      if (u === 1) return aim()
+      count(mix(from, to, u))
+    }})
+    say(res.score >= 99.995 ? `100.00 — identical pixels (${picture.name} vs ${other.name})` : `${res.score.toFixed(2)} — ${picture.name} vs ${other.name}`)
   }
 
   // ---- Looking ----
@@ -325,6 +429,14 @@
   }
   /** What the big number isn't saying. */
   function figures() {
+    if (ask === 'pair') {
+      $('change').textContent = 'Original'
+      $('saved').textContent = weigh(picture.bytes)
+      $('other').textContent = 'Copy'
+      $('now').textContent = weigh(other.bytes)
+      $('gains').classList.remove('worth')
+      return
+    }
     const less = 100 - shown.size / picture.bytes * 100
     $('change').textContent = less < 0 ? 'Bigger by' : 'Smaller by'
     $('saved').textContent = Math.round(Math.abs(less)) + '%'
@@ -333,11 +445,26 @@
     $('gains').classList.toggle('worth', shown.size < picture.bytes)
   }
   const count = v => {
-    number.textContent = ask === 'score' ? points(Math.floor(v)) : weigh(v)
+    number.textContent = isScore() ? points(Math.floor(v)) : weigh(v)
     showing = v
   }
   /** The big number and the moth: the answer when there is one, and otherwise what's being asked for. */
   function aim() {
+    if (ask === 'pair') {
+      if (shown) count(shown.score)
+      else { number.textContent = '—'; showing = 100 }
+      number.classList.toggle('wish', !shown || shown.score >= 99.995)
+      slab.classList.toggle('told', !!shown)
+      target.max = 100
+      target.step = 1
+      target.value = clamp(Math.floor(current()), 0, 100)
+      target.disabled = true
+      target.setAttribute('aria-label', 'SSIMULACRA 2 score')
+      target.setAttribute('aria-valuetext', shown ? points(Math.floor(shown.score)) : 'none')
+      gauge.wake()
+      return
+    }
+    target.disabled = false
     count(current())
     number.classList.toggle('wish', !shown || shown === picture.same)
     slab.classList.toggle('told', !!shown)
@@ -363,10 +490,10 @@
     let z = 1, w = 0, h = 0, marks = [], cols = new Float64Array(0), grown = new Map(), sit = null, over = null, line = null, wide = 0
     const foot = () => h - 36, room = () => foot() - wide * .84 - 10
     const put = copy => [across(copy[ask]), ask === 'score' ? Math.min(1, Math.sqrt(copy.size / range()[1])) : clamp(copy.score / 100, 0, 1)]
-    const standing = () => picture ? [...picture.tries.values()].filter(copy => copy.score !== null).concat(picture.same) : []
+    const standing = () => !picture || ask === 'pair' ? [] : [...picture.tries.values()].filter(copy => copy.score !== null).concat(picture.same)
     /** Marks for this question: where, how long, and what's written under it. */
     function lay() {
-      if (ask === 'score') {
+      if (isScore()) {
         const words = {10:'Bad', 30:'Poor', 50:'Fair', 70:'Good', 100:'Same'}
         marks = Array.from({length:101}, (_, i) => ({at:i / 100, long:i % 10 ? i % 5 ? 0 : 1 : 2, text:words[i]}))
       } else {
@@ -388,8 +515,8 @@
     }
     /** Places end labels flush with the ruler and interior labels centred, dropping any that would crowd. */
     function place(c) {
-      c.font = ask === 'score' ? '17px Alegreya, serif' : '14px Plex, monospace'
-      const gap = c.measureText('0').width * (ask === 'score' ? 2 : 4), taken = [], shown = new Set(), placed = []
+      c.font = isScore() ? '17px Alegreya, serif' : '14px Plex, monospace'
+      const gap = c.measureText('0').width * (isScore() ? 2 : 4), taken = [], shown = new Set(), placed = []
       const order = marks.filter(m => m.text).sort((a, b) => (b.at === 0 || b.at === 1) - (a.at === 0 || a.at === 1) || a.at - b.at)
       for (const m of order) {
         const long = c.measureText(m.text).width
@@ -447,7 +574,7 @@
         cols[i] = toward(cols[i], line && u >= line.from && u <= line.to ? line.height(u) : 0)
       }
       for (const copy of all) grown.set(copy, toward(grown.get(copy) ?? 0, 1))
-      const perch = shown ? put(shown)[1] : picture && at === 1 ? put(picture.same)[1] : line ? line.height(at) : 0
+      const perch = ask === 'pair' ? 0 : shown ? put(shown)[1] : picture && at === 1 ? put(picture.same)[1] : line ? line.height(at) : 0
       sit ??= [at, perch]
       sit = [toward(sit[0], at), toward(sit[1], perch)]
       paint(c, all)
@@ -482,11 +609,11 @@
         c.fill()
       }
       // What the moth stands on, down to the exact place on the ruler.
-      stem(sit[0] * w, up(sit[1]), 2.5, shown ? TONE.red : TONE.paper)
+      if (ask !== 'pair' || shown) stem(sit[0] * w, up(sit[1]), 2.5, shown ? TONE.red : TONE.paper)
       c.fillStyle = TONE.paper
       c.fillRect(-1, y0, w + 2, 3)
       const {shown:labelled, placed} = place(c)
-      if (ask === 'score') {
+      if (isScore()) {
         for (const {at, long} of marks) {
           c.fillStyle = long === 2 ? TONE.paper : long ? TONE.dim : '#5a5450'
           c.fillRect(at * w - (long === 2 ? 1 : .5), y0 + 3, long === 2 ? 2 : 1, [4, 7, 11][long])
@@ -532,11 +659,11 @@
       if (next !== over) { over = next; wake() }
       box.style.cursor = over ? 'pointer' : ''
     }
-    box.addEventListener('pointerenter', e => { if (!grip && e.pointerType === 'mouse') hover(e) })
+    box.addEventListener('pointerenter', e => { if (!grip && ask !== 'pair' && e.pointerType === 'mouse') hover(e) })
     box.addEventListener('pointerleave', e => { if (!grip && e.pointerType === 'mouse' && over) { over = null; wake() } })
     box.addEventListener('contextmenu', e => { if (e.pointerType === 'touch') e.preventDefault() })
     box.addEventListener('pointerdown', e => {
-      if (e.button) return
+      if (e.button || ask === 'pair') return
       try { box.setPointerCapture(e.pointerId) } catch {}
       e.preventDefault()
       // A hand on the ruler needs no outline. The keys bring it back.
@@ -548,7 +675,7 @@
       if (!p.touch) press(p)
     })
     box.addEventListener('pointermove', e => {
-      if (!grip) { if (e.pointerType === 'mouse') hover(e); return }
+      if (!grip) { if (ask !== 'pair' && e.pointerType === 'mouse') hover(e); return }
       if (e.pointerId !== grip.id) return
       if (!grip.dragged && Math.hypot(e.clientX - grip.x0, e.clientY - grip.y0) >= 6) grip.dragged = true
       const dx = e.clientX - grip.x, dt = Math.max(1, e.timeStamp - grip.t), p = at(e)
@@ -609,9 +736,9 @@
   const reading = $('reading'), pass = reader($('panel'))
   let ghost = null, stopTurn = null
   radios(document.querySelector('.asks'), b => {
-    const to = b.id === 'good' ? 'score' : 'size'
+    const to = b.id === 'pair' ? 'pair' : b.id === 'good' ? 'score' : 'size'
     if (to === ask) return
-    const up = to === 'size'
+    const was = ask, order = {pair:0, size:1, score:2}, up = order[to] < order[was]
     stop()
     ghost?.remove()
     stopTurn?.()
@@ -635,6 +762,40 @@
     }
     Sound.sweep()
     ask = to
+    slab.classList.toggle('pair', ask === 'pair')
+    $('swap').hidden = !(ask === 'pair' && picture && other)
+    $('open').textContent = openLabel()
+    if (!picture) {
+      shown = null
+      say(emptyHint())
+      gauge.lay()
+      aim()
+      return
+    }
+    if (ask === 'pair') {
+      if (other) comparePair()
+      else {
+        shown = null
+        slab.classList.remove('found')
+        look.blind()
+        look.wipe(picture.sheet, {time:300})
+        say('Now drop or open a copy to compare.')
+        gauge.lay()
+        aim()
+      }
+      return
+    }
+    if (was === 'pair') {
+      shown = null
+      span = null
+      fit()
+      if (goal.size >= picture.bytes) goal.size = near(picture.bytes / 2)
+      if (big(picture)) sample(picture).catch(() => {})
+      gauge.lay()
+      aim()
+      find()
+      return
+    }
     if (shown) {
       say('')
       keepGoal(shown)
@@ -645,7 +806,14 @@
     if (!shown) find()
   })
   $('open').onclick = $('sleeper').onclick = () => { Lacra.load(); $('file').click() }
-  $('file').onchange = e => { take(e.target.files[0]); e.target.value = '' }
+  $('swap').onclick = () => {
+    if (!picture || !other) return
+    Sound.sweep()
+    ;[picture, other] = [other, picture]
+    paired = null
+    comparePair()
+  }
+  $('file').onchange = e => { take(e.target.files); e.target.value = '' }
   const files = e => e.dataTransfer?.types.includes('Files')
   addEventListener('dragover', e => {
     if (!files(e)) return
@@ -657,13 +825,13 @@
     if (!files(e)) return
     e.preventDefault()
     moth.drag = false
-    take(e.dataTransfer.files[0])
+    take(e.dataTransfer.files)
   })
-  addEventListener('paste', e => take(e.clipboardData.files[0]))
+  addEventListener('paste', e => take(e.clipboardData.files))
   save.onclick = () => Sound.thunk(1.6, 0, .6)
   gauge.lay()
   aim()
-  say(matchMedia('(pointer: coarse)').matches ? 'Tap the moth and pick a picture to make smaller.\nIt stays on this device.' : 'Drop or paste a picture to make a smaller JPEG.\nIt stays on this device.')
+  say(emptyHint())
   whileSeen(stage, (dt, t) => look.frame(dt, t))
 
   // Until there's a picture, a moth sleeps where it will go. It wakes up when a file comes near.

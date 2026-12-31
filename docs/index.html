@@ -4,9 +4,9 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,minimum-scale=1">
 <title>Lacra: SSIMULACRA 2 and Butteraugli in Blood</title>
-<meta name="description" content="Lacra is a quality checker for pictures and video. Shrink one and it tells you what you lost. It runs SSIMULACRA 2 on pictures and video, and Butteraugli on pictures. Get it as a command, a C library or a Blood library.">
+<meta name="description" content="Lacra is a quality checker for pictures and video. Compare two. Get a score and a map of changes. It runs SSIMULACRA 2 on pictures and video, and Butteraugli on pictures. Get it as a command, a C library or a Blood library.">
 <meta property="og:title" content="Lacra">
-<meta property="og:description" content="Lacra is a quality checker for pictures and video. Shrink one and it tells you what you lost. It runs SSIMULACRA 2 on pictures and video, and Butteraugli on pictures. Get it as a command, a C library or a Blood library.">
+<meta property="og:description" content="Lacra is a quality checker for pictures and video. Compare two. Get a score and a map of changes. It runs SSIMULACRA 2 on pictures and video, and Butteraugli on pictures. Get it as a command, a C library or a Blood library.">
 <meta property="og:image" content="https://jwinpbe.github.io/lacra/card.png">
 <meta property="og:image:alt" content="LACRA in tall scarlet letters, a bloodshot eye open in each A, and a moth resting across the word.">
 <meta name="twitter:card" content="summary_large_image">
@@ -46,13 +46,13 @@
 <div id="dive">
 <div class="mast"><header>
 <a href="#top" aria-label="Lacra, top of page"><svg class="mark"><use href="#mark"/></svg></a>
-<small>Free, open source, and written in <a href="https://blood-lang.org/">Blood</a>.</small>
+<small>Free, <a href="https://github.com/jwinpbe/lacra">open source</a>, and written in <a href="https://blood-lang.org/">Blood</a>.</small>
 <nav><a href="#copy">Pictures</a><a href="#race">Speed</a><a href="#film">Video</a><a href="#run">Try it</a><a href="#get">Get it</a></nav>
 </header></div>
 <section id="top" class="page">
 <h1><img src="lacra.svg" alt="Lacra" width="2505" height="832"><canvas id="gaze" aria-hidden="true"></canvas></h1>
 <canvas id="hero" aria-hidden="true"></canvas>
-<p class="lede"><span>Lacra is a <br>quality checker <br>for pictures <br>and video.</span> <span>Shrink one <br>and it tells <br>you what <br>you lost.</span> <small>Free, open source, and written in <a href="https://blood-lang.org/">Blood</a>.</small></p>
+<p class="lede"><span>Lacra is a <br>quality checker <br>for pictures <br>and video.</span> <span>Compare two. <br>Get a score <br>and a map <br>of changes.</span> <small>Free, <a href="https://github.com/jwinpbe/lacra">open source</a>, and written in <a href="https://blood-lang.org/">Blood</a>.</small></p>
 </section>
 <canvas id="eye" aria-hidden="true" hidden></canvas>
 </div>
@@ -61,7 +61,7 @@
 <section id="copy" class="page">
 <div class="stage" id="stage"><div class="layers"><img id="print" src="12.jpg" alt="An engraved cream and scarlet moth on black, with four eyespots." width="1120" height="820" draggable="false"></div></div>
 <div class="verdict">
-<h2>How small before it shows?</h2>
+<h2>How close does it look?</h2>
 <div class="score"><p><a href="https://codecs.wiki/docs/metrics/SSIMULACRA2#scoring">SSIMULACRA 2</a> score, out of 100</p><output id="score">47</output><div class="scale" aria-hidden="true"><svg class="mark" id="needle"><use href="#mark"/></svg><i style="--at:10">Bad</i><i style="--at:30">Poor</i><i style="--at:50">Fair</i><i style="--at:70">Good</i><i style="--at:100">Same</i></div></div>
 <div class="choose"><p id="pickSize">Pick a moth.</p>
 <div class="sizes" id="sizes" role="radiogroup" aria-labelledby="pickSize"></div></div>
@@ -70,11 +70,11 @@
 </div>
 
 <section id="race" class="page">
-<div class="title"><h2>C++ lands one.<br>Rust lands two.<br>Blood lands ten.</h2><p>Each landing scores the same pair of pictures.</p></div>
+<div class="title"><h2>C++ lands one.<br>Rust lands two.<br>Blood lands ten.</h2><p>Same pair of pictures.<br><em>4–10×</em> faster.<br><em>10×</em> less memory.<br><em>0.0001</em> from exact.</p></div>
 <canvas id="swarm" aria-hidden="true"></canvas>
-<div class="tally blood"><b id="many">10</b><span><a href="https://github.com/jwinpbe/lacra">Lacra</a>, in Blood<br>16 ms on 8 cores<br>16 MB peak<br>within 0.0001 points</span></div>
-<div class="tally cpp"><b id="cpp">1</b><span>C++, by <a href="https://github.com/cloudinary/ssimulacra2">Cloudinary</a><br>173 ms on 1 core<br>159 MB peak<br>up to 1.9 points off</span></div>
-<div class="tally rust"><b id="rust">2</b><span>Rust, by <a href="https://github.com/imazen/fast-ssim2">Imazen</a><br>67 ms on 8 cores<br>167 MB peak<br>up to 1.7 points off</span></div>
+<div class="tally blood"><b id="many">10</b><span><a href="https://github.com/jwinpbe/lacra">Lacra</a>, in Blood<br><em>16 ms</em> on 8 cores<br><em>16 MB</em> peak<br><em>0.0001</em> from exact</span></div>
+<div class="tally cpp"><b id="cpp">1</b><span>C++, by <a href="https://github.com/cloudinary/ssimulacra2">Cloudinary</a><br><em>173 ms</em>, 1 thread<br><em>159 MB</em> peak<br>up to <em>1.9</em> points off</span></div>
+<div class="tally rust"><b id="rust">2</b><span>Rust, by <a href="https://github.com/imazen/fast-ssim2">Imazen</a><br><em>67 ms</em> on 8 cores<br><em>167 MB</em> peak<br>up to <em>1.7</em> points off</span></div>
 <button class="again" id="again" aria-label="Replay race" disabled><svg viewBox="0 0 24 24" aria-hidden="true"><use href="#round"/></svg></button>
 </section>
 
@@ -106,8 +106,8 @@
 </section>
 
 <section id="run" class="page">
-<h2>Now your picture:</h2>
-<div class="slab" id="slab">
+<h2>Now your pictures:</h2>
+<div class="slab pair" id="slab">
 <div class="frame">
 <div class="view">
 <canvas id="sleeper" aria-hidden="true"></canvas>
@@ -116,21 +116,21 @@
 <p id="hint" role="status"></p>
 </div>
 <div class="wants">
-<div class="asks"><button id="small" aria-pressed="true">How small do<br>you need it?</button><button id="good" aria-pressed="false">What does it<br>have to bench?</button></div>
+<div class="asks"><button id="pair" aria-pressed="true">Compare<br>two</button><button id="small" aria-pressed="false">Fit by<br>size</button><button id="good" aria-pressed="false">Fit by<br>score</button></div>
 <div class="panel" id="panel">
 <div id="reading">
-<output id="goal">500 KB</output>
-<dl><div><dt id="change">Smaller by</dt><dd id="saved">0%</dd></div><div><dt id="other">Size</dt><dd id="now">0 KB</dd></div></dl>
-<div class="gauge" id="gauge"><canvas aria-hidden="true"></canvas><input type="range" id="target" min="0" max="1000" value="566" aria-label="Maximum file size"><svg class="mark" id="aim" aria-hidden="true"><use href="#mark"/></svg></div>
+<output id="goal">—</output>
+<dl><div><dt id="change">Original</dt><dd id="saved">—</dd></div><div><dt id="other">Copy</dt><dd id="now">—</dd></div></dl>
+<div class="gauge" id="gauge"><canvas aria-hidden="true"></canvas><input type="range" id="target" min="0" max="100" value="100" aria-label="Score" disabled><svg class="mark" id="aim" aria-hidden="true"><use href="#mark"/></svg></div>
 </div>
-<div class="gains" id="gains"><p id="word" role="status"></p><div class="keys"><a class="plate" id="save" download>Save</a><button class="plate" id="open">Open a picture</button><input type="file" id="file" accept="image/*" hidden></div></div>
+<div class="gains" id="gains"><p id="word" role="status"></p><div class="keys"><a class="plate" id="save" download>Save</a><button class="plate" id="swap" hidden>Swap</button><button class="plate" id="open">Open pictures</button><input type="file" id="file" accept="image/*" multiple hidden></div></div>
 </div>
 </div>
 </div>
 </section>
 
 <section id="get" class="page">
-<h2>./<em>lacra</em><span id="verb" aria-hidden="true"></span></h2>
+<div class="what"><h2>./<em>lacra</em><span id="verb" aria-hidden="true"></span></h2><p>CLI, C &amp; Blood libraries.<br>SSIMULACRA 2 &amp; Butteraugli.</p></div>
 <div class="fetch">
 <div id="boxes" role="radiogroup" aria-label="Platform"><button role="radio" value="linux-x86_64">Linux</button><button role="radio" value="linux-arm64">Linux ARM</button><button role="radio" value="macos-arm64">macOS</button></div>
 <a href="https://github.com/jwinpbe/lacra">Source</a>

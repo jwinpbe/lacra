@@ -44,6 +44,12 @@ const Lacra = (() => {
         const n = pixels.byteLength, source = put(pixels), copy = put(jpeg), heat = room(n)
         const score = lib.lacra_heat(source, n, width, height, copy, jpeg.length, heat, n)
         return {pixels:at(heat, n).slice().buffer, score}
+      },
+      compare({original, copy, width, height}) {
+        const n = original.byteLength, a = put(original), b = put(copy), heat = room(n)
+        const score = lib.lacra_compare(a, n, b, n, width, height, heat, n)
+        if (score !== score) throw Error("Lacra couldn't score them")
+        return {pixels:at(heat, n).slice().buffer, score}
       }
     }
     navigator.locks?.request(name, () => new Promise(() => {})).catch(() => {})

@@ -67,3 +67,17 @@ pub fn heat(original: [u8], w: u32, h: u32, copy: [u8], mut out: [u8]) -> f64 {
         } catch { _ => std.f64.NAN }
     }
 }
+
+/// Paints where raw RGBA `copy` differs from `original` into `out`, as RGBA, and returns the SSIMULACRA 2 score.
+@export("lacra_compare")
+pub fn compare(original: [u8], copy: [u8], w: u32, h: u32, mut out: [u8]) -> f64 {
+    provide { std.tasks.PoolTasks } {
+        try {
+            let heat = lacra.heat_pixels(original, copy, w.to_u64(), h.to_u64(), .Rgba8)?
+            let painted = heat.paint()
+            if painted.len() != out.len() { return std.f64.NAN }
+            let _ = std.slice.copy_bytes(mut out, painted)
+            heat.score
+        } catch { _ => std.f64.NAN }
+    }
+}
